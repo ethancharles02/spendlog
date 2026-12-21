@@ -18,7 +18,7 @@ mixin DragSelect<W extends StatefulWidget> on State<W> {
   List<int> get rowIds;
 
   // Rows between the held row and the finger are added, or removed if the held row was selected.
-  int? _dragStart;
+  int? _dragStart; // the id of the held row, not its index: the list can reload during a drag
   Offset _dragAt = Offset.zero;
   Timer? _autoScroll;
   Set<int> _dragBase = {};
@@ -53,7 +53,7 @@ mixin DragSelect<W extends StatefulWidget> on State<W> {
     final i = _rowAt(d.globalPosition);
     if (i == null) return;
     HapticFeedback.selectionClick();
-    _dragStart = i;
+    _dragStart = rowIds[i];
     _dragBase = {...selected};
     _dragAdds = !selected.contains(rowIds[i]);
     _dragAt = d.globalPosition;
@@ -85,8 +85,8 @@ mixin DragSelect<W extends StatefulWidget> on State<W> {
   }
 
   void _dragTo(Offset global) {
-    final start = _dragStart, end = _rowAt(global);
-    if (start == null || end == null) return;
+    final start = _dragStart == null ? -1 : rowIds.indexOf(_dragStart!), end = _rowAt(global);
+    if (start == -1 || end == null || end >= rowIds.length) return;
     final ids = rowIds.sublist(min(start, end), max(start, end) + 1);
     setState(() {
       selected

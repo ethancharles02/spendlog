@@ -87,6 +87,11 @@ void csvTests() {
     expect(guessChargesNegative(rows.sublist(3), 2), false); // tie: one charge, one payment
   });
 
+  test('headerIndex ignores an empty field at the end of data rows', () {
+    final rows = parseCsv('Date,Description,Amount\n12/01/2026,A,-1.00,\n12/02/2026,B,-2.00,\n12/03/2026,C,-3.00,\n');
+    expect(headerIndex(rows), 0);
+  });
+
   test('guessColumns prefers the description column', () {
     final chaseChecking = ['Details', 'Posting Date', 'Description', 'Amount', 'Type', 'Balance', 'Check or Slip #'];
     expect(guessColumns(chaseChecking), (date: 1, description: 2, amount: 3));
@@ -104,6 +109,8 @@ void csvTests() {
     expect(parseDate('12/5/26'), DateTime(2026, 12, 5));
     expect(parseDate('2026-12-05'), DateTime(2026, 12, 5));
     expect(parseDate('Pending'), null);
+    expect(parseDate('13/01/2026'), null); // day/month order, not a valid month
+    expect(parseAmount('−4.20'), -420); // Unicode minus
     expect(parseAmount(r'-$1,234.56'), -123456);
     expect(parseAmount('(12.50)'), -1250);
     expect(parseAmount('7'), 700);

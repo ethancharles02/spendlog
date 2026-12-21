@@ -1,29 +1,313 @@
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:google_sign_in/google_sign_in.dart';
 
 import 'db.dart';
 import 'incomes_page.dart';
 import 'logic.dart';
+import 'main.dart' show platform, shownTab;
 import 'purchases_page.dart' show askText, PurchasesPage;
 
-/// Settings. Each entry opens its own page.
-class ProfilePage extends StatelessWidget {
+/// The profile on screen, sharing, and settings. Each settings entry opens its own page.
+/// Opens [page] in a pull-up sheet over most of the screen.
+Future<T?> openSheet<T>(BuildContext context, Widget page) => showModalBottomSheet<T>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  showDragHandle: true,
+  backgroundColor: Theme.of(context).scaffoldBackgroundColor, // no seam between the handle and the page
+  builder: (_) => FractionallySizedBox(heightFactor: 0.9, child: page),
+);
+
+class ProfilePage extends StatefulWidget {
   const ProfilePage({super.key});
 
   @override
+  State<ProfilePage> createState() => _ProfilePageState();
+}
+
+class _ProfilePageState extends State<ProfilePage> {
+  String? _busy; // 'syncing' or 'reloading' while the sync status shows a spinner
+  List<Profile> _profiles = [];
+  List<Invite> _invites = [];
+  List<Invite> _sent = [];
+  Map<String, String> _people = {};
+
+  @override
+  void initState() {
+    super.initState();
+    shownTab.addListener(_loadIfShown);
+    _load();
+  }
+
+  void _loadIfShown() {
+    if (shownTab.value == 3) _load();
+  }
+
+  @override
+  void dispose() {
+    shownTab.removeListener(_loadIfShown);
+    super.dispose();
+  }
+
+  String _profileName(String id) {
+    final p = _profiles.where((p) => p.id == id).firstOrNull;
+    return id == me || p == null ? 'Your profile' : "${p.name}'s profile";
+  }
+
+  Future<void> _pickProfile() async {
+    final id = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.5,
+        maxChildSize: 0.9,
+        builder: (context, scroll) => ListView(
+          controller: scroll,
+          children: [
+            const ListTile(title: Text('Switch profile')),
+            for (final p in _profiles)
+              ListTile(
+                leading: Icon(p.id == profileId ? Icons.radio_button_checked : Icons.radio_button_unchecked),
+                title: Text(_profileName(p.id)),
+                onTap: () => Navigator.pop(context, p.id),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (id == null || id == profileId) return;
+    lastVendors = {}; // they belong to the profile that was open
+    lastCategories = [];
+    setState(() => profileId = id);
+  }
+
+  Future<void> _signOut() async {
+    if (unsynced.value != 0) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Sign out anyway?'),
+          content: const Text('Some changes are not sent to the cloud yet. If you sign out now, they are lost.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+            TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Sign out')),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    await clearForSignOut();
+    await GoogleSignIn.instance.signOut();
+    await FirebaseAuth.instance.signOut();
+  }
+
+  Future<void> _syncNow() => _showBusy('syncing', syncNow);
+
+  /// Shows [label] in the sync status while [action] runs, and its error message if it returns one.
+  Future<void> _showBusy(String label, Future<String?> Function() action) async {
+    setState(() => _busy = label);
+    // Shown for at least a moment, so a fast action still shows that the tap did something.
+    final minimum = Future.delayed(const Duration(milliseconds: 600));
+    String? error;
+    try {
+      error = await action();
+      await minimum;
+      await _load();
+    } catch (e) {
+      error = 'Something went wrong: $e';
+    } finally {
+      if (mounted) setState(() => _busy = null);
+    }
+    if (error != null && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
+  }
+
+  Future<void> _load() async {
+    final (List<Profile>, List<Invite>, List<Invite>, Map<String, String>) r;
+    try {
+      r = (await profiles(), await invitesToMe(), await invitesSent(), await sharedWith());
+    } catch (e) {
+      loadFailed(e);
+      return;
+    }
+    if (!mounted) return;
+    if (!r.$1.any((p) => p.id == profileId)) profileId = me; // the owner stopped sharing it
+    setState(() {
+      _profiles = r.$1;
+      _invites = r.$2;
+      _sent = r.$3;
+      _people = r.$4;
+    });
+  }
+
+  Future<void> _sendInvites() async {
+    final emails = await openSheet<List<String>>(
+      context,
+      SharePage(skip: {myEmail, ..._people.values, for (final i in _sent) i.to}),
+    );
+    if (emails == null) return;
+    await sendInvites(emails);
+    _load();
+  }
+
+  Future<void> _reload() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Reload data from the cloud?'),
+        content: const Text("The app deletes this phone's copy of your data and downloads it again from the cloud."),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Reload')),
+        ],
+      ),
+    );
+    if (ok == true && mounted) await _showBusy('reloading', reloadFromCloud);
+  }
+
+  Future<void> _accept(Invite i) async {
+    if (!await acceptInvite(i) && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Could not accept. Are you online?')));
+    }
+    _load();
+  }
+
+  Future<void> _remove(String uid, String email) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Stop sharing with $email?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Stop sharing')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await removeAccess(uid);
+    _load();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final header = Theme.of(context).textTheme.titleSmall;
+    Widget title(String text) => Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+      child: Text(text, style: header),
+    );
     Widget entry(IconData icon, String title, Widget page) => ListTile(
       leading: Icon(icon),
       title: Text(title),
       trailing: const Icon(Icons.chevron_right),
-      onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => page)),
+      onTap: () => openSheet(context, page),
     );
     return Scaffold(
       appBar: AppBar(title: const Text('Profile')),
-      body: ListView(
-        children: [
-          entry(Icons.category_outlined, 'Manage categories', const CategoriesPage()),
-          entry(Icons.savings_outlined, 'Budgets and income', const BudgetSettingsPage()),
-        ],
+      body: RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(
+          children: [
+            ValueListenableBuilder(
+              valueListenable: unsynced,
+              builder: (_, n, _) => ListTile(
+                leading: Icon(
+                  _busy != null
+                      ? Icons.cloud_sync_outlined
+                      : n == 0
+                      ? Icons.cloud_done_outlined
+                      : Icons.cloud_upload_outlined,
+                ),
+                title: Text(switch (n) {
+                  _ when _busy != null => 'Sync status: $_busy…',
+                  0 => 'Sync status: up to date',
+                  null => 'Sync status: changes from earlier not sent yet',
+                  1 => 'Sync status: 1 change not sent yet',
+                  _ => 'Sync status: $n changes not sent yet',
+                }),
+                subtitle: n == 0 || _busy != null ? null : const Text('They go to the cloud when the phone is online'),
+                trailing: _busy != null
+                    ? const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: SizedBox.square(dimension: 24, child: CircularProgressIndicator(strokeWidth: 2)),
+                      )
+                    : IconButton(tooltip: 'Sync now', icon: const Icon(Icons.sync), onPressed: _syncNow),
+              ),
+            ),
+            for (final i in _invites)
+              ListTile(
+                leading: const Icon(Icons.mail_outline),
+                title: Text('${i.fromName} wants to share their profile with you'),
+                subtitle: Row(
+                  children: [
+                    TextButton(onPressed: () => _accept(i), child: const Text('Accept')),
+                    TextButton(
+                      onPressed: () async {
+                        await deleteInvite(i);
+                        _load();
+                      },
+                      child: const Text('Decline'),
+                    ),
+                  ],
+                ),
+              ),
+            title('Selected profile'),
+            ListTile(
+              leading: const Icon(Icons.account_circle_outlined),
+              title: Text(_profileName(profileId)),
+              subtitle: _profiles.length > 1 ? const Text('Tap to switch profile') : null,
+              trailing: const Icon(Icons.unfold_more),
+              onTap: _pickProfile,
+            ),
+            title('Settings of this profile'),
+            entry(Icons.category_outlined, 'Manage categories', const CategoriesPage()),
+            entry(Icons.savings_outlined, 'Budgets and income', const BudgetSettingsPage()),
+            title('Sharing your profile'),
+            ListTile(
+              leading: const Icon(Icons.person_add_alt),
+              title: const Text('Invite people'),
+              onTap: _sendInvites,
+            ),
+            for (final MapEntry(key: uid, value: email) in _people.entries)
+              ListTile(
+                leading: const Icon(Icons.person_outline),
+                title: Text(email),
+                subtitle: const Text('Can view and edit'),
+                trailing: IconButton(
+                  icon: const Icon(Icons.close),
+                  tooltip: 'Stop sharing',
+                  onPressed: () => _remove(uid, email),
+                ),
+              ),
+            for (final i in _sent)
+              ListTile(
+                leading: const Icon(Icons.schedule),
+                title: Text(i.to),
+                subtitle: const Text('Invite sent'),
+                trailing: IconButton(
+                  icon: const Icon(Icons.close),
+                  tooltip: 'Take back the invite',
+                  onPressed: () async {
+                    await deleteInvite(i);
+                    _load();
+                  },
+                ),
+              ),
+            const Divider(),
+            ListTile(
+              leading: const Icon(Icons.cloud_sync_outlined),
+              title: const Text('Reload data from the cloud'),
+              onTap: _reload,
+            ),
+            ListTile(
+              leading: const Icon(Icons.logout),
+              title: const Text('Sign out'),
+              subtitle: Text(myEmail),
+              onTap: _signOut,
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -186,7 +470,12 @@ class _CategoriesPageState extends State<CategoriesPage> {
   }
 
   Future<void> _delete(Category c) async {
-    final count = await purchaseCount(c.id);
+    final int count;
+    try {
+      count = await serverPurchaseCount(c.id);
+    } catch (_) {
+      return _say('Connect to the internet to delete a category.');
+    }
     if (!mounted) return;
     // The dialog returns the replacement category: (id: null) means uncategorized, a null record means cancel.
     // (id: c.id) means the user picks a category for each purchase.
@@ -229,12 +518,20 @@ class _CategoriesPageState extends State<CategoriesPage> {
     if (choice.id == c.id) {
       await Navigator.push(
         context,
-        MaterialPageRoute(builder: (_) => PurchasesPage(only: (title: c.name, test: (p) => p.categoryId == c.id))),
+        MaterialPageRoute(builder: (_) => PurchasesPage(only: (title: c.name, load: () => categoryPurchases(c.id)))),
       );
       return _delete(c); // Asks again with the purchases that are left.
     }
-    await deleteCategory(c.id, choice.id);
+    try {
+      await deleteCategory(c.id, choice.id);
+    } catch (_) {
+      return _say('Connect to the internet to delete a category.');
+    }
     _load();
+  }
+
+  void _say(String text) {
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
   @override
@@ -268,6 +565,143 @@ class _CategoriesPageState extends State<CategoriesPage> {
                 ],
               ),
             ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A full-screen page like Google Drive sharing: each added email becomes a card that can be removed.
+class SharePage extends StatefulWidget {
+  const SharePage({super.key, required this.skip});
+
+  /// Emails that cannot be added: the user's own, and people who already have access or an invite.
+  final Set<String> skip;
+
+  @override
+  State<SharePage> createState() => _SharePageState();
+}
+
+class _SharePageState extends State<SharePage> {
+  final _field = TextEditingController();
+  final _emails = <String>[];
+  String? _error;
+  List<({String name, String email})> _contacts = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _field.addListener(() => setState(() {}));
+    _loadContacts();
+  }
+
+  /// The phone's contacts that have an email. They stay on the phone.
+  Future<void> _loadContacts() async {
+    final rows = await platform.invokeListMethod<List<Object?>>('contacts') ?? [];
+    if (!mounted) return;
+    setState(() => _contacts = [for (final r in rows) (name: r[0] as String, email: (r[1] as String).toLowerCase())]);
+  }
+
+  /// Up to 5 contacts whose name or email contains the typed text.
+  List<({String name, String email})> get _suggestions {
+    final typed = _field.text.trim().toLowerCase();
+    if (typed.isEmpty) return [];
+    return _contacts
+        .where((c) => !_emails.contains(c.email) && !widget.skip.contains(c.email))
+        .where((c) => c.name.toLowerCase().contains(typed) || c.email.contains(typed))
+        .take(5)
+        .toList();
+  }
+
+  @override
+  void dispose() {
+    _field.dispose();
+    super.dispose();
+  }
+
+  /// Adds the typed email as a card. Returns false if the text is not an email that can be added.
+  bool _add() {
+    final email = _field.text.trim().toLowerCase();
+    if (email.isEmpty) return true;
+    final error = !RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(email)
+        ? 'Enter an email address.'
+        : widget.skip.contains(email)
+        ? 'This person already has access or an invite.'
+        : null;
+    setState(() {
+      _error = error;
+      if (error != null) return;
+      if (!_emails.contains(email)) _emails.add(email);
+      _field.clear();
+    });
+    return error == null;
+  }
+
+  void _send() {
+    if (_add() && _emails.isNotEmpty) Navigator.pop(context, _emails);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canSend = _emails.isNotEmpty || _field.text.trim().isNotEmpty;
+    return Scaffold(
+      appBar: AppBar(
+        leading: const CloseButton(),
+        title: const Text('Share your profile'),
+        actions: [IconButton(icon: const Icon(Icons.send), tooltip: 'Send', onPressed: canSend ? _send : null)],
+      ),
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: InputDecorator(
+              decoration: InputDecoration(labelText: 'To', errorText: _error),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final e in _emails)
+                    InputChip(
+                      avatar: CircleAvatar(child: Text(e[0].toUpperCase())),
+                      label: Text(e),
+                      onDeleted: () => setState(() => _emails.remove(e)),
+                    ),
+                  TextField(
+                    controller: _field,
+                    autofocus: true,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: const InputDecoration.collapsed(hintText: 'Add Google emails'),
+                    onChanged: (text) {
+                      if (_error != null) setState(() => _error = null);
+                      // A comma ends an email. Spaces stay, so a full name can filter the contacts.
+                      if (text.endsWith(',')) {
+                        _field.text = text.substring(0, text.length - 1);
+                        _add();
+                      }
+                    },
+                    onSubmitted: (_) => _add(),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Expanded(
+            child: ListView(
+              children: [
+                for (final c in _suggestions)
+                  ListTile(
+                    leading: CircleAvatar(child: Text((c.name.isEmpty ? c.email : c.name)[0].toUpperCase())),
+                    title: Text(c.name.isEmpty ? c.email : c.name),
+                    subtitle: c.name.isEmpty ? null : Text(c.email),
+                    onTap: () {
+                      _field.text = c.email;
+                      _add();
+                    },
+                  ),
+              ],
+            ),
+          ),
         ],
       ),
     );

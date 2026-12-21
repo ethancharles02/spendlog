@@ -52,7 +52,7 @@ class CardListener : NotificationListenerService() {
                 openDb(context).use {
                     DatabaseUtils.longForQuery(
                         it,
-                        """SELECT (SELECT count(*) FROM purchases WHERE seen = 0) + (SELECT count(*) FROM raw_notifications
+                        """SELECT IFNULL((SELECT value FROM meta WHERE key = 'unseen'), 0) + (SELECT count(*) FROM raw_notifications
                             WHERE id > IFNULL((SELECT value FROM meta WHERE key = 'last_raw_id'), 0)
                             AND (title LIKE '%$%' OR text LIKE '%$%' OR big_text LIKE '%$%'))""",
                         null,

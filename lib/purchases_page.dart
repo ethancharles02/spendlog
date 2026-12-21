@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show platform;
+import 'main.dart' show platform, shownTab;
 import 'month_bar.dart';
 
 enum PurchaseSort {
@@ -33,8 +33,8 @@ var _descending = true;
 class PurchasesPage extends StatefulWidget {
   const PurchasesPage({super.key, this.only});
 
-  /// When set, shows only the purchases that pass `test`, under `title`, with no month selector.
-  final ({String title, bool Function(Purchase) test})? only;
+  /// When set, shows the purchases that `load` returns, under `title`, with no month selector.
+  final ({String title, Future<List<Purchase>> Function() load})? only;
 
   @override
   State<PurchasesPage> createState() => _PurchasesPageState();
@@ -44,33 +44,58 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
   late final AppLifecycleListener _lifecycle;
   bool _hasAccess = true;
   List<Purchase> _purchases = [];
+  bool _loaded = false;
   Map<String, Vendor> _vendors = {};
   List<Category> _categories = [];
+  Map<(int, int), int> _monthBudgets = {};
 
   @override
   void initState() {
     super.initState();
-    _lifecycle = AppLifecycleListener(onResume: _load);
+    _lifecycle = AppLifecycleListener(onResume: _loadIfShown);
+    shownTab.addListener(_loadIfShown);
     _load();
+  }
+
+  void _loadIfShown() {
+    if (widget.only != null || shownTab.value == 0) _load();
   }
 
   @override
   void dispose() {
     _lifecycle.dispose();
+    shownTab.removeListener(_loadIfShown);
     super.dispose();
   }
 
+  int _loads = 0; // only the newest load shows, so a slow older one cannot show another month or profile
+
   Future<void> _load() async {
-    final hasAccess = await platform.invokeMethod<bool>('hasAccess') ?? false;
-    await importNotifications();
-    platform.invokeMethod('updateNotice');
-    final (p, v, c) = (await purchases(), await vendors(), await categories());
-    if (!mounted) return;
+    final load = ++_loads;
+    final month = _month;
+    final List<Purchase> p;
+    final Map<String, Vendor> v;
+    final List<Category> c;
+    final Map<(int, int), int> b;
+    final bool hasAccess;
+    try {
+      hasAccess = await platform.invokeMethod<bool>('hasAccess') ?? false;
+      await importNotifications();
+      updateNotice();
+      final read = widget.only?.load ?? () => purchases(month, periodEnd(month, false));
+      (p, v, c, b) = (await read(), await vendors(), await categories(), await monthBudgets());
+    } catch (e) {
+      if (loadFailed(e) && mounted) _load();
+      return;
+    }
+    if (!mounted || load != _loads) return;
     setState(() {
       _hasAccess = hasAccess;
       _purchases = p;
+      _loaded = true;
       _vendors = v;
       _categories = c;
+      _monthBudgets = b;
     });
   }
 
@@ -108,13 +133,27 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
     final names = {for (final c in _categories) c.id: c.name};
     final colors = Theme.of(context).colorScheme;
     final only = widget.only;
-    final end = periodEnd(_month, false);
-    final shown = [
-      for (final p in _purchases)
-        if (only == null ? !p.time.isBefore(_month) && p.time.isBefore(end) : only.test(p)) p,
-    ]..sort(sortPurchases(_sort, descending: _descending));
-    final bar = monthBar(context, _month, (m, _) => setState(() => _month = m));
+    final shown = [..._purchases]..sort(sortPurchases(_sort, descending: _descending));
+    final bar = monthBar(context, _month, (m, _) {
+      setState(() {
+        _month = m;
+        _purchases = [];
+        _loaded = false;
+      });
+      _load();
+    });
     _shownIds = [for (final p in shown) p.id];
+    // Budget use of each category this month. Lists from other places can span months, so they show none.
+    final spent = <int, int>{};
+    final budgets = <int, int>{};
+    if (only == null) {
+      for (final p in _purchases) {
+        if (p.categoryId case final id?) spent[id] = (spent[id] ?? 0) + p.cents;
+      }
+      for (final c in _categories) {
+        if (_monthBudgets[(c.id, monthKey(_month))] ?? c.budgetCents case final b?) budgets[c.id] = b;
+      }
+    }
     final allSelected = shown.every((p) => selected.contains(p.id));
     final selectBar = AppBar(
       leading: IconButton(
@@ -181,7 +220,11 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                         children: [
                           ListTile(
                             title: Text(
-                              only != null ? 'No purchases left.' : 'No purchases in ${formatMonth(_month)}.',
+                              !_loaded
+                                  ? 'Loading purchases…'
+                                  : only != null
+                                  ? 'No purchases left.'
+                                  : 'No purchases in ${formatMonth(_month)}.',
                             ),
                           ),
                         ],
@@ -201,6 +244,8 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                                 ? names[suggestCategory(p.vendor, name, _vendors.values)]
                                 : null;
                             final isSelected = selected.contains(p.id);
+                            final budget = budgets[p.categoryId];
+                            final over = budget != null && spent[p.categoryId]! > budget;
                             return selectableRow(
                               i,
                               ListTile(
@@ -238,9 +283,28 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                                   children: [
                                     Text(
                                       dollars(p.cents),
-                                      style: Theme.of(context).textTheme.titleMedium
-                                          ?.copyWith(color: p.cents < 0 ? colors.tertiary : null),
+                                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                                        color: over
+                                            ? colors.error
+                                            : p.cents < 0
+                                            ? colors.tertiary
+                                            : null,
+                                      ),
                                     ),
+                                    if (budget != null)
+                                      Padding(
+                                        padding: const EdgeInsets.symmetric(vertical: 4),
+                                        child: SizedBox(
+                                          width: 64,
+                                          child: LinearProgressIndicator(
+                                            value: budget <= 0 ? 1 : (spent[p.categoryId]! / budget).clamp(0, 1),
+                                            minHeight: 4,
+                                            borderRadius: BorderRadius.circular(2),
+                                            color: over ? colors.error : null,
+                                            semanticsLabel: 'Budget used',
+                                          ),
+                                        ),
+                                      ),
                                     if (p.resolved)
                                       Icon(
                                         Icons.check_circle,
@@ -287,8 +351,9 @@ class _PurchaseFormState extends State<PurchaseForm> {
   bool _nameEdited = false; // stops the vendor field overwriting a name the user typed
   late DateTime _time = widget.purchase?.time ?? widget.draft?.date ?? DateTime.now();
   late int? _picked = widget.purchase?.categoryId;
-  Map<String, Vendor> _vendors = {};
-  List<Category> _categories = [];
+  // The last loaded lookups show at once. _loadLookups then reloads them.
+  Map<String, Vendor> _vendors = lastVendors;
+  List<Category> _categories = lastCategories;
 
   @override
   void initState() {
@@ -296,6 +361,7 @@ class _PurchaseFormState extends State<PurchaseForm> {
     _vendor.addListener(() {
       if (!_nameEdited) _displayName.text = _nameSuggestion() ?? _displayName.text;
     });
+    _displayName.text = _nameSuggestion() ?? '';
     _displayName.addListener(() => setState(() {}));
     _loadLookups();
   }
@@ -324,7 +390,7 @@ class _PurchaseFormState extends State<PurchaseForm> {
     setState(() {
       _vendors = v;
       _categories = c;
-      _displayName.text = _nameSuggestion() ?? '';
+      if (!_nameEdited) _displayName.text = _nameSuggestion() ?? '';
     });
   }
 

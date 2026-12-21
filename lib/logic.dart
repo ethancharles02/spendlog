@@ -124,12 +124,21 @@ List<List<String>> parseCsv(String input) {
 
 /// Index of the header row. Some banks put summary lines first; those are narrower than the table.
 int headerIndex(List<List<String>> rows) {
+  // Some banks end each data row, but not the header, with an empty field. It does not count.
+  int width(List<String> r) {
+    var n = r.length;
+    while (n > 0 && r[n - 1].trim().isEmpty) {
+      n--;
+    }
+    return n;
+  }
+
   final counts = <int, int>{};
   for (final r in rows) {
-    counts[r.length] = (counts[r.length] ?? 0) + 1;
+    counts[width(r)] = (counts[width(r)] ?? 0) + 1;
   }
-  final width = counts.entries.reduce((a, b) => b.value > a.value ? b : a).key;
-  return rows.indexWhere((r) => r.length == width);
+  final most = counts.entries.reduce((a, b) => b.value > a.value ? b : a).key;
+  return rows.indexWhere((r) => width(r) == most);
 }
 
 /// Guesses the date, description and amount columns from header names.
@@ -162,8 +171,10 @@ DateTime? parseDate(String s) {
   if (m != null) return DateTime(int.parse(m[1]!), int.parse(m[2]!), int.parse(m[3]!));
   m = RegExp(r'^(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})\b').firstMatch(s);
   if (m == null) return null;
-  final y = int.parse(m[3]!);
-  return DateTime(y < 100 ? 2000 + y : y, int.parse(m[1]!), int.parse(m[2]!));
+  final y = int.parse(m[3]!), month = int.parse(m[1]!), day = int.parse(m[2]!);
+  final d = DateTime(y < 100 ? 2000 + y : y, month, day);
+  // DateTime rolls over 13/01 into the next year. Such a date (day/month order) is not read.
+  return d.month == month && d.day == day ? d : null;
 }
 
 /// Reads "-$1,234.56", "(12.50)" or "12.50" as signed cents.
@@ -172,7 +183,7 @@ int? parseAmount(String s) {
   final digits = s.replaceAll(RegExp(r'[^\d.]'), '');
   final v = double.tryParse(digits);
   if (v == null) return null;
-  final negative = s.contains('-') || (s.startsWith('(') && s.endsWith(')'));
+  final negative = s.contains('-') || s.contains('−') || (s.startsWith('(') && s.endsWith(')'));
   return (negative ? -1 : 1) * (v * 100).round();
 }
 

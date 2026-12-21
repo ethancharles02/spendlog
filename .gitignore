@@ -9,6 +9,7 @@ build/
 coverage/
 *.iml
 .idea/
+.vscode/
 .metadata
 pubspec.lock.bak
 
@@ -35,3 +36,7 @@ android/app/release/
 *.log
 *.swp
 .history/
+
+# Firebase config (recreate with: flutterfire configure)
+android/app/google-services.json
+lib/firebase_options.dart

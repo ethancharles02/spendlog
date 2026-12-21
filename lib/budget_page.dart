@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'incomes_page.dart';
 import 'logic.dart';
+import 'main.dart' show shownTab;
 import 'month_bar.dart';
 import 'purchases_page.dart' show askText, PurchasesPage;
 
@@ -28,25 +29,43 @@ class _BudgetPageState extends State<BudgetPage> {
   @override
   void initState() {
     super.initState();
-    _lifecycle = AppLifecycleListener(onResume: _load);
+    _lifecycle = AppLifecycleListener(onResume: _loadIfShown);
+    shownTab.addListener(_loadIfShown);
     _load();
+  }
+
+  void _loadIfShown() {
+    if (shownTab.value == 1) _load();
   }
 
   @override
   void dispose() {
     _lifecycle.dispose();
+    shownTab.removeListener(_loadIfShown);
     super.dispose();
   }
 
+  int _loads = 0; // only the newest load shows, so a slow older one cannot show another month or profile
+
   Future<void> _load() async {
-    await importNotifications();
-    final (c, t, b, i) = (
-      await categories(),
-      await totals(_month, periodEnd(_month, _wholeYear)),
-      await monthBudgets(),
-      await incomes(),
-    );
-    if (!mounted) return;
+    final load = ++_loads;
+    final List<Category> c;
+    final Map<int?, int> t;
+    final Map<(int, int), int> b;
+    final List<Income> i;
+    try {
+      await importNotifications();
+      (c, t, b, i) = (
+        await categories(),
+        await totals(_month, periodEnd(_month, _wholeYear)),
+        await monthBudgets(),
+        await incomes(),
+      );
+    } catch (e) {
+      if (loadFailed(e) && mounted) _load();
+      return;
+    }
+    if (!mounted || load != _loads) return;
     setState(() {
       _categories = c;
       _totals = t;
@@ -127,7 +146,7 @@ class _BudgetPageState extends State<BudgetPage> {
                 leading: Icon(Icons.help_outline, color: colors.error),
                 title: const Text('Uncategorized'),
                 subtitle: const Text('Tap to pick categories'),
-                trailing: Text(dollars(uncategorized), style: text.titleMedium),
+                trailing: Text('${dollars(uncategorized)} spent', style: text.titleMedium),
                 onTap: () async {
                   await Navigator.push(
                     context,
@@ -135,10 +154,10 @@ class _BudgetPageState extends State<BudgetPage> {
                       builder: (_) => PurchasesPage(
                         only: (
                           title: 'Uncategorized',
-                          test: (p) =>
-                              p.categoryId == null &&
-                              !p.time.isBefore(_month) &&
-                              p.time.isBefore(periodEnd(_month, _wholeYear)),
+                          load: () async => [
+                            for (final p in await purchases(_month, periodEnd(_month, _wholeYear)))
+                              if (p.categoryId == null) p,
+                          ],
                         ),
                       ),
                     ),
@@ -193,7 +212,7 @@ class _BudgetPageState extends State<BudgetPage> {
     return ListTile(
       title: Text(c.name),
       trailing: Text(
-        budget == null ? dollars(spent) : '${dollars(spent)} / ${dollars(budget)}',
+        budget == null ? '${dollars(spent)} spent' : '${dollars(spent)} / ${dollars(budget)}',
         style: over ? TextStyle(color: colors.error, fontWeight: FontWeight.bold) : null,
       ),
       subtitle: budget == null

@@ -2,16 +2,20 @@ package io.github.ethancharles02.finance_viewer
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.ContactsContract.CommonDataKinds.Email
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 private const val PICK_FILE = 1
+private const val READ_CONTACTS = 2
 
 class MainActivity : FlutterActivity() {
     private var pendingPick: MethodChannel.Result? = null
+    private var pendingContacts: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -41,9 +45,30 @@ class MainActivity : FlutterActivity() {
                         putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/*", "application/vnd.ms-excel", "application/octet-stream"))
                     }, PICK_FILE)
                 }
+                // Returns [name, email] pairs. Asks for the contacts permission the first time.
+                "contacts" -> if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+                    result.success(contactEmails())
+                } else {
+                    pendingContacts?.success(emptyList<List<String>>())
+                    pendingContacts = result
+                    requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), READ_CONTACTS)
+                }
                 else -> result.notImplemented()
             }
         }
+    }
+
+    private fun contactEmails(): List<List<String>> =
+        contentResolver.query(Email.CONTENT_URI, arrayOf(Email.DISPLAY_NAME_PRIMARY, Email.ADDRESS), null, null, null)?.use {
+            buildList { while (it.moveToNext()) add(listOf(it.getString(0) ?: "", it.getString(1) ?: "")) }
+        }.orEmpty()
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != READ_CONTACTS) return
+        val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+        pendingContacts?.success(if (granted) contactEmails() else emptyList())
+        pendingContacts = null
     }
 
     @Deprecated("FlutterActivity still routes results here")

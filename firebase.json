@@ -1,0 +1,24 @@
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "finance-viewer-dd624",
+          "appId": "1:485888915173:android:ffe4467ed787e173df460c",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "finance-viewer-dd624",
+          "configurations": {
+            "android": "1:485888915173:android:ffe4467ed787e173df460c"
+          }
+        }
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules"
+  }
+}

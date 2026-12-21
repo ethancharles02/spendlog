@@ -3,14 +3,8 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show platform;
+import 'main.dart' show platform, shownTab;
 import 'purchases_page.dart' show PurchaseForm;
-
-// The last import lives here, not in widget state, so it survives switching tabs.
-List<String>? _header;
-List<List<String>> _data = [];
-CsvMapping? _mapping;
-final _rejected = <(BankLine, int)>{}; // (bank line, purchase id) pairs the user said do not match
 
 /// Imports a bank CSV, lets the user confirm the matches, and lists the charges that match no purchase in the log.
 class BankPage extends StatefulWidget {
@@ -21,6 +15,11 @@ class BankPage extends StatefulWidget {
 }
 
 class _BankPageState extends State<BankPage> with DragSelect {
+  // The last import. The page stays alive while you use other tabs, and goes away on sign-out.
+  List<String>? _header;
+  List<List<String>> _data = [];
+  CsvMapping? _mapping;
+  final _rejected = <(BankLine, int)>{}; // (bank line, purchase id) pairs the user said do not match
   List<BankLine> _lines = [];
   final _offered = <int>{}; // purchase ids of matches shown before, so only new matches start selected
   List<BankLine> _unmatched = [];
@@ -30,7 +29,18 @@ class _BankPageState extends State<BankPage> with DragSelect {
   @override
   void initState() {
     super.initState();
-    _match();
+    shownTab.addListener(_matchIfShown);
+  }
+
+  // Matches again against the selected profile, which can be another one since the last match.
+  void _matchIfShown() {
+    if (shownTab.value == 2) _match();
+  }
+
+  @override
+  void dispose() {
+    shownTab.removeListener(_matchIfShown);
+    super.dispose();
   }
 
   Future<void> _import() async {
@@ -74,7 +84,14 @@ class _BankPageState extends State<BankPage> with DragSelect {
   Future<void> _match() async {
     if (_mapping == null) return;
     final lines = bankLines(_data, _mapping!);
-    final (logged, vendorMap) = (await purchases(), await vendors());
+    // Matches are at most 3 days apart, so only purchases near the lines' dates are needed.
+    final dates = [for (final l in lines) l.date]..sort();
+    final (logged, vendorMap) = (
+      dates.isEmpty
+          ? <Purchase>[]
+          : await purchases(dates.first.subtract(const Duration(days: 4)), dates.last.add(const Duration(days: 5))),
+      await vendors(),
+    );
     final r = matchBank(lines, [
       for (final p in logged) (time: p.time, cents: p.cents),
     ], skip: (b, i) => _rejected.contains((b, logged[i].id)));

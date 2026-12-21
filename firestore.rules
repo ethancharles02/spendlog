@@ -1,0 +1,46 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function email() {
+      return request.auth.token.email.lower();
+    }
+
+    // profiles/{owner uid}: members = the owner and the people who accepted an invite.
+    match /profiles/{pid} {
+      allow read: if signedIn() && (request.auth.uid == pid || request.auth.uid in resource.data.members);
+      allow create: if signedIn() && request.auth.uid == pid && request.resource.data.members == [pid];
+      // The owner can change anything, stays a member, and can only remove members, never add them.
+      allow update: if signedIn() && request.auth.uid == pid && pid in request.resource.data.members
+          && request.resource.data.members.hasOnly(resource.data.members)
+        // Someone with an invite can add only themselves, and must use up the invite in the same write.
+        || signedIn()
+          && exists(/databases/$(database)/documents/invites/$(pid + '_' + email()))
+          && !existsAfter(/databases/$(database)/documents/invites/$(pid + '_' + email()))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'emails'])
+          && request.resource.data.members == resource.data.members.concat([request.auth.uid])
+          && request.resource.data.emails.diff(resource.data.emails).affectedKeys() == [request.auth.uid].toSet()
+          && request.resource.data.emails[request.auth.uid] == email();
+
+      match /{collection}/{doc} {
+        allow read, write: if signedIn() && (request.auth.uid == pid
+          || request.auth.uid in get(/databases/$(database)/documents/profiles/$(pid)).data.members);
+      }
+    }
+
+    // invites/{sender uid}_{receiver email}
+    match /invites/{id} {
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['from', 'fromName', 'to'])
+        && request.resource.data.from == request.auth.uid
+        && request.resource.data.fromName is string && request.resource.data.fromName.size() <= 254
+        && request.resource.data.to is string && request.resource.data.to.size() <= 254
+        && request.resource.data.to == request.resource.data.to.lower()
+        && id == request.auth.uid + '_' + request.resource.data.to;
+      allow read, delete: if signedIn() && (resource.data.from == request.auth.uid || resource.data.to == email());
+    }
+  }
+}
