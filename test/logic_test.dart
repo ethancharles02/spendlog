@@ -1,0 +1,147 @@
+import 'package:finance_viewer/logic.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  csvTests();
+  test('parseNotification', () {
+    expect(parseNotification('Starbucks', r'$4.50 with Visa •••• 1234'), (cents: 450, vendor: 'Starbucks'));
+    expect(parseNotification('Best Buy', r'$1,234.56 with Mastercard'), (cents: 123456, vendor: 'Best Buy'));
+    expect(parseNotification(r'$12 at Shell', null), (cents: 1200, vendor: 'Shell'));
+    expect(parseNotification(r'Paid $3.00', 'with Visa'), (cents: 300, vendor: 'Unknown'));
+    expect(parseNotification('Find My Device', 'Your phone is locatable'), null);
+    expect(parseNotification('Amazon', r'-$12.50 to Visa •••• 1234'), (cents: -1250, vendor: 'Amazon'));
+    expect(parseNotification('Amazon', r'−$3.00'), (cents: -300, vendor: 'Amazon'));
+    expect(parseNotification('Amazon', r'$-3.00'), (cents: -300, vendor: 'Amazon'));
+    expect(parseNotification('Gas - Shell', r'$40.00'), (cents: 4000, vendor: 'Gas - Shell'));
+    const discover =
+        'As You Requested \nA transaction of \$4.50 has been initiated at COFFEE SHOP #12 on January 5, 2026. Tap to view.  ';
+    expect(parseNotification('Purchase Alert', discover), (cents: 450, vendor: 'COFFEE SHOP #12'));
+  });
+
+  test('vendorKey', () {
+    expect(vendorKey('STARBUCKS #1234'), 'starbucks');
+    expect(vendorKey("JOE'S DINER #2"), 'joes diner');
+  });
+
+  test('suggestCategory', () {
+    final vendors = [
+      (key: 'amzn mktp us k', displayName: 'Amazon', categoryId: 3),
+      (key: 'joes diner', displayName: null, categoryId: 2),
+      (key: 'no category yet', displayName: 'Nothing', categoryId: null),
+    ];
+    expect(suggestCategory('AMZN Mktp US*2K3', '', vendors), 3); // same vendor
+    expect(suggestCategory('', 'amazon', vendors), 3); // same name, any case
+    expect(suggestCategory("JOE'S DINER #7", 'Joes', vendors), 2);
+    expect(suggestCategory('Amazon.com', 'Amazon.com', vendors), null); // no partial matches
+    expect(suggestCategory('KROGER #512', 'Kroger', vendors), null); // no built-in store list
+    expect(suggestCategory('', 'Nothing', vendors), null);
+  });
+
+  test('nameOptions', () {
+    const names = ['Amazon', 'Kroger', 'Kro', 'Joes Diner'];
+    expect(nameOptions('KROGER #512', names), ['Kroger']); // whole name inside, not "Kro"
+    expect(nameOptions('ama', names), ['Amazon']);
+    expect(nameOptions('', names), names);
+    expect(nameOptions('kroger', names), []); // already exact
+    expect(nameOptions("JOE'S DINER #2", names), ['Joes Diner']);
+  });
+
+  test('dollars', () {
+    expect(dollars(450), r'$4.50');
+    expect(dollars(123456789), r'$1,234,567.89');
+    expect(dollars(-5), r'-$0.05');
+    expect(signedDollars(450), r'+$4.50');
+    expect(signedDollars(-450), r'-$4.50');
+    expect(signedDollars(0), r'$0.00');
+  });
+}
+
+void csvTests() {
+  test('periodIncome', () {
+    final incomes = <Income>[
+      (id: 1, month: null, cents: 4000, note: 'Salary'),
+      (id: 2, month: 202612, cents: 500, note: 'Bonus'),
+      (id: 3, month: 202611, cents: 100, note: 'Gift'),
+    ];
+    expect(periodIncome(incomes, [202612]), 4500);
+    expect(periodIncome(incomes, [202611, 202612]), 8600);
+    expect(periodIncome([], [202612]), 0);
+  });
+
+  test('monthRange', () {
+    expect(monthRange(202611, 202702), [202611, 202612, 202701, 202702]);
+    expect(monthRange(202612, 202612), [202612]);
+  });
+
+  test('parseCsv and headerIndex', () {
+    const csv =
+        '\uFEFFDescription,,Summary Amt.\r\nBeginning balance,,"1,000.00"\r\n\r\n'
+        'Date,Description,Amount,Running Bal.\r\n'
+        '12/01/2026,"JOE\'S ""BEST"" DINER, NYC",-12.50,987.50\r\n'
+        '12/02/2026,PAYMENT THANK YOU,500.00,1487.50\n';
+    final rows = parseCsv(csv);
+    expect(rows.length, 5);
+    expect(rows[3][1], 'JOE\'S "BEST" DINER, NYC');
+    expect(headerIndex(rows), 2);
+    expect(guessColumns(rows[2]), (date: 0, description: 1, amount: 2));
+    expect(guessChargesNegative(rows.sublist(3), 2), false); // tie: one charge, one payment
+  });
+
+  test('guessColumns prefers the description column', () {
+    final chaseChecking = ['Details', 'Posting Date', 'Description', 'Amount', 'Type', 'Balance', 'Check or Slip #'];
+    expect(guessColumns(chaseChecking), (date: 1, description: 2, amount: 3));
+  });
+
+  test('guessColumns prefers transaction date', () {
+    expect(guessColumns(['Post Date', 'Transaction Date', 'Merchant', 'Debit', 'Credit']), (
+      date: 1,
+      description: 2,
+      amount: 3,
+    ));
+  });
+
+  test('parseDate and parseAmount', () {
+    expect(parseDate('12/5/26'), DateTime(2026, 12, 5));
+    expect(parseDate('2026-12-05'), DateTime(2026, 12, 5));
+    expect(parseDate('Pending'), null);
+    expect(parseAmount(r'-$1,234.56'), -123456);
+    expect(parseAmount('(12.50)'), -1250);
+    expect(parseAmount('7'), 700);
+    expect(parseAmount(''), null);
+  });
+
+  test('bankLines signs charges positive and skips bad rows', () {
+    final rows = [
+      ['12/01/2026', 'STARBUCKS', '-6.45'],
+      ['12/02/2026', 'PAYMENT', '500.00'],
+      ['bad date', 'X', '-1.00'],
+      ['12/03/2026', 'SHORT ROW'],
+    ];
+    const m = (date: 0, description: 1, amount: 2, chargesNegative: true);
+    expect(bankLines(rows, m), [
+      (date: DateTime(2026, 12, 1), description: 'STARBUCKS', cents: 645),
+      (date: DateTime(2026, 12, 2), description: 'PAYMENT', cents: -50000),
+    ]);
+  });
+
+  test('matchBank', () {
+    final bank = [
+      (date: DateTime(2026, 12, 3), description: 'STARBUCKS', cents: 645), // posted 2 days later
+      (date: DateTime(2026, 12, 3), description: 'STARBUCKS', cents: 645), // second identical charge
+      (date: DateTime(2026, 12, 10), description: 'KROGER', cents: 8412), // too far from purchase
+      (date: DateTime(2026, 12, 4), description: 'UNKNOWN LLC', cents: 9999),
+      (date: DateTime(2026, 12, 5), description: 'REFUND', cents: -645), // matches the logged refund, not the charge
+    ];
+    final purchases = [
+      (time: DateTime(2026, 12, 1, 23, 30), cents: 645),
+      (time: DateTime(2026, 12, 2), cents: 8412),
+      (time: DateTime(2026, 12, 6), cents: -645),
+    ];
+    final r = matchBank(bank, purchases);
+    expect(r.unmatched.map((b) => b.description), ['STARBUCKS', 'UNKNOWN LLC', 'KROGER']);
+    expect(r.matched.map((m) => m.$2), [0, 2]);
+    // A rejected pair is skipped, so the line stays unmatched.
+    final again = matchBank(bank, purchases, skip: (b, i) => b.description == 'REFUND' && i == 2);
+    expect(again.unmatched.map((b) => b.description), contains('REFUND'));
+  });
+}

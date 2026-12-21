@@ -1,0 +1,509 @@
+import 'package:flutter/material.dart';
+
+import 'db.dart';
+import 'drag_select.dart';
+import 'logic.dart';
+import 'main.dart' show platform;
+import 'month_bar.dart';
+
+enum PurchaseSort {
+  date('Date'),
+  resolved('Resolved'),
+  amount('Amount');
+
+  const PurchaseSort(this.label);
+  final String label;
+}
+
+/// Ascending: oldest first; unresolved before resolved (then by date); or smallest amount first.
+int Function(Purchase, Purchase) sortPurchases(PurchaseSort sort, {required bool descending}) {
+  int ascending(Purchase a, Purchase b) => switch (sort) {
+    PurchaseSort.date => a.time.compareTo(b.time),
+    PurchaseSort.resolved => a.resolved != b.resolved ? (a.resolved ? 1 : -1) : a.time.compareTo(b.time),
+    PurchaseSort.amount => a.cents.compareTo(b.cents),
+  };
+  return descending ? (a, b) => ascending(b, a) : ascending;
+}
+
+// Kept outside the widget so they survive switching tabs. They reset when the app starts.
+DateTime _month = thisMonth();
+var _sort = PurchaseSort.date;
+var _descending = true;
+
+class PurchasesPage extends StatefulWidget {
+  const PurchasesPage({super.key, this.only});
+
+  /// When set, shows only the purchases that pass `test`, under `title`, with no month selector.
+  final ({String title, bool Function(Purchase) test})? only;
+
+  @override
+  State<PurchasesPage> createState() => _PurchasesPageState();
+}
+
+class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
+  late final AppLifecycleListener _lifecycle;
+  bool _hasAccess = true;
+  List<Purchase> _purchases = [];
+  Map<String, Vendor> _vendors = {};
+  List<Category> _categories = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle = AppLifecycleListener(onResume: _load);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final hasAccess = await platform.invokeMethod<bool>('hasAccess') ?? false;
+    await importNotifications();
+    platform.invokeMethod('updateNotice');
+    final (p, v, c) = (await purchases(), await vendors(), await categories());
+    if (!mounted) return;
+    setState(() {
+      _hasAccess = hasAccess;
+      _purchases = p;
+      _vendors = v;
+      _categories = c;
+    });
+  }
+
+  Future<void> _edit(Purchase? p) async {
+    if (p != null && !p.seen) await markSeen(p.id);
+    if (!mounted) return;
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => PurchaseForm(purchase: p)));
+    _load();
+  }
+
+  List<int> _shownIds = [];
+  @override
+  List<int> get rowIds => _shownIds;
+
+  Future<void> _deleteSelected() async {
+    final n = selected.length;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Delete $n purchase${n == 1 ? '' : 's'}?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await deletePurchases(selected.toList());
+    selected.clear();
+    _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final names = {for (final c in _categories) c.id: c.name};
+    final colors = Theme.of(context).colorScheme;
+    final only = widget.only;
+    final end = periodEnd(_month, false);
+    final shown = [
+      for (final p in _purchases)
+        if (only == null ? !p.time.isBefore(_month) && p.time.isBefore(end) : only.test(p)) p,
+    ]..sort(sortPurchases(_sort, descending: _descending));
+    final bar = monthBar(context, _month, (m, _) => setState(() => _month = m));
+    _shownIds = [for (final p in shown) p.id];
+    final allSelected = shown.every((p) => selected.contains(p.id));
+    final selectBar = AppBar(
+      leading: IconButton(
+        tooltip: 'Cancel selection',
+        icon: const Icon(Icons.close),
+        onPressed: () => setState(selected.clear),
+      ),
+      title: Text('${selected.length} selected'),
+      actions: [
+        IconButton(
+          tooltip: allSelected ? 'Select none' : 'Select all',
+          icon: Icon(allSelected ? Icons.deselect : Icons.select_all),
+          onPressed: () => setState(() => allSelected ? selected.clear() : selected.addAll(shown.map((p) => p.id))),
+        ),
+        IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete_outline), onPressed: _deleteSelected),
+      ],
+    );
+    return PopScope(
+      canPop: selected.isEmpty,
+      onPopInvokedWithResult: (didPop, _) => didPop ? null : setState(selected.clear),
+      child: Scaffold(
+        appBar: selected.isNotEmpty
+            ? selectBar
+            : AppBar(
+                title: only == null ? bar.title : Text(only.title),
+                actions: [
+                  if (only == null) ...bar.actions,
+                  IconButton(
+                    tooltip: _descending ? 'Descending' : 'Ascending',
+                    icon: Icon(_descending ? Icons.arrow_downward : Icons.arrow_upward),
+                    onPressed: () => setState(() => _descending = !_descending),
+                  ),
+                  PopupMenuButton<PurchaseSort>(
+                    tooltip: 'Sort',
+                    icon: const Icon(Icons.sort),
+                    onSelected: (s) => setState(() => _sort = s),
+                    itemBuilder: (_) => [
+                      for (final s in PurchaseSort.values)
+                        CheckedPopupMenuItem(value: s, checked: s == _sort, child: Text(s.label)),
+                    ],
+                  ),
+                ],
+              ),
+        floatingActionButton: only != null || selected.isNotEmpty
+            ? null
+            : FloatingActionButton(tooltip: 'Add purchase', onPressed: () => _edit(null), child: const Icon(Icons.add)),
+        body: Column(
+          children: [
+            if (!_hasAccess && only == null)
+              ListTile(
+                tileColor: colors.errorContainer,
+                title: const Text('Notification access is off'),
+                subtitle: const Text('The app needs it to log card purchases.'),
+                trailing: FilledButton(
+                  onPressed: () => platform.invokeMethod('openSettings'),
+                  child: const Text('Grant'),
+                ),
+              ),
+            Expanded(
+              child: RefreshIndicator(
+                onRefresh: _load,
+                child: shown.isEmpty
+                    ? ListView(
+                        children: [
+                          ListTile(
+                            title: Text(
+                              only != null ? 'No purchases left.' : 'No purchases in ${formatMonth(_month)}.',
+                            ),
+                          ),
+                        ],
+                      )
+                    : selectionGestures(
+                        ListView.separated(
+                          key: selectionListKey,
+                          controller: selectionScroll,
+                          padding: const EdgeInsets.only(bottom: 88),
+                          itemCount: shown.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (_, i) {
+                            final p = shown[i];
+                            final vendor = _vendors[vendorKey(p.vendor)];
+                            final name = vendor?.displayName ?? p.vendor;
+                            final suggested = p.categoryId == null
+                                ? names[suggestCategory(p.vendor, name, _vendors.values)]
+                                : null;
+                            final isSelected = selected.contains(p.id);
+                            return selectableRow(
+                              i,
+                              ListTile(
+                                selected: isSelected,
+                                leading: selected.isNotEmpty
+                                    ? Icon(
+                                        isSelected ? Icons.check_circle : Icons.radio_button_unchecked,
+                                        semanticLabel: isSelected ? 'Selected' : 'Not selected',
+                                      )
+                                    : Badge(
+                                        isLabelVisible: !p.seen,
+                                        child: Icon(
+                                          p.source == 'manual' ? Icons.edit_note : Icons.credit_card,
+                                          semanticLabel: p.seen ? p.source : '${p.source}, new',
+                                        ),
+                                      ),
+                                title: Text(name, style: p.seen ? null : const TextStyle(fontWeight: FontWeight.bold)),
+                                subtitle: Text.rich(
+                                  TextSpan(
+                                    children: [
+                                      TextSpan(
+                                        text:
+                                            '${names[p.categoryId] ?? (suggested == null ? 'Uncategorized' : 'Suggested: $suggested')} · ${formatDate(p.time)}',
+                                        style: p.categoryId == null ? TextStyle(color: colors.error) : null,
+                                      ),
+                                      if (p.note != null) TextSpan(text: '\n${p.note}'),
+                                    ],
+                                  ),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                trailing: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    Text(
+                                      dollars(p.cents),
+                                      style: Theme.of(context).textTheme.titleMedium
+                                          ?.copyWith(color: p.cents < 0 ? colors.tertiary : null),
+                                    ),
+                                    if (p.resolved)
+                                      Icon(
+                                        Icons.check_circle,
+                                        size: 18,
+                                        color: colors.primary,
+                                        semanticLabel: 'Resolved',
+                                      ),
+                                  ],
+                                ),
+                                onTap: () => selected.isNotEmpty ? toggle(p.id) : _edit(p),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Adds a purchase (when [purchase] is null, optionally pre-filled from [draft]) or edits one.
+class PurchaseForm extends StatefulWidget {
+  const PurchaseForm({super.key, this.purchase, this.draft});
+  final Purchase? purchase;
+  final BankLine? draft;
+
+  @override
+  State<PurchaseForm> createState() => _PurchaseFormState();
+}
+
+class _PurchaseFormState extends State<PurchaseForm> {
+  final _form = GlobalKey<FormState>();
+  late final _cents = widget.purchase?.cents ?? widget.draft?.cents;
+  late final _amount = TextEditingController(text: _cents == null ? '' : (_cents / 100).toStringAsFixed(2));
+  late final _vendor = TextEditingController(text: widget.purchase?.vendor ?? widget.draft?.description ?? '');
+  final _displayName = TextEditingController();
+  late final _note = TextEditingController(text: widget.purchase?.note ?? '');
+  late bool _resolved = widget.purchase?.resolved ?? widget.draft != null; // a bank line is already confirmed
+  final _nameFocus = FocusNode();
+  bool _nameEdited = false; // stops the vendor field overwriting a name the user typed
+  late DateTime _time = widget.purchase?.time ?? widget.draft?.date ?? DateTime.now();
+  late int? _picked = widget.purchase?.categoryId;
+  Map<String, Vendor> _vendors = {};
+  List<Category> _categories = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _vendor.addListener(() {
+      if (!_nameEdited) _displayName.text = _nameSuggestion() ?? _displayName.text;
+    });
+    _displayName.addListener(() => setState(() {}));
+    _loadLookups();
+  }
+
+  @override
+  void dispose() {
+    _nameFocus.dispose();
+    super.dispose();
+  }
+
+  /// The name saved for this vendor, or else the vendor text itself.
+  String? _nameSuggestion() {
+    final vendor = _vendor.text.trim();
+    if (vendor.isEmpty) return null;
+    return _vendors[vendorKey(vendor)]?.displayName ?? vendor;
+  }
+
+  /// Names already used, for the autocomplete list.
+  List<String> get _usedNames =>
+      {for (final v in _vendors.values) ?v.displayName}.toList()
+        ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+
+  Future<void> _loadLookups() async {
+    final (v, c) = (await vendors(), await categories());
+    if (!mounted) return;
+    setState(() {
+      _vendors = v;
+      _categories = c;
+      _displayName.text = _nameSuggestion() ?? '';
+    });
+  }
+
+  int? get _suggested => suggestCategory(_vendor.text, _displayName.text, _vendors.values);
+
+  Future<void> _newCategory() async {
+    final name = await askText(context, 'New category', '');
+    if (name == null || name.isEmpty) return;
+    final existing = _categories.where((x) => x.name.toLowerCase() == name.toLowerCase()).firstOrNull;
+    final id = existing?.id ?? await addCategory(name);
+    final c = await categories();
+    setState(() {
+      _categories = c;
+      _picked = id;
+    });
+  }
+
+  Future<void> _save() async {
+    if (!_form.currentState!.validate()) return;
+    final name = _displayName.text.trim(), vendor = _vendor.text.trim(), note = _note.text.trim();
+    await savePurchase(
+      id: widget.purchase?.id,
+      cents: (double.parse(_amount.text.replaceAll(RegExp(r'[$,\s]'), '')) * 100).round(),
+      vendor: vendor.isEmpty ? name : vendor,
+      time: _time,
+      categoryId: _picked ?? _suggested,
+      displayName: name,
+      note: note.isEmpty ? null : note,
+      resolved: _resolved,
+    );
+    if (mounted) Navigator.pop(context);
+  }
+
+  Future<void> _delete() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Delete this purchase?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await deletePurchase(widget.purchase!.id);
+    if (mounted) Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selected = _picked ?? _suggested;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.purchase == null ? 'Add purchase' : 'Edit purchase'),
+        actions: [
+          if (widget.purchase != null)
+            IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete_outline), onPressed: _delete),
+        ],
+      ),
+      body: Form(
+        key: _form,
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            TextFormField(
+              controller: _amount,
+              decoration: const InputDecoration(labelText: 'Amount', prefixText: r'$ '),
+              keyboardType: const TextInputType.numberWithOptions(signed: true, decimal: true),
+              autofocus: widget.purchase == null && widget.draft == null,
+              validator: (s) {
+                final v = double.tryParse(s?.replaceAll(RegExp(r'[$,\s]'), '') ?? '');
+                return v == null || v == 0 ? 'Enter an amount' : null;
+              },
+            ),
+            RawAutocomplete<String>(
+              textEditingController: _displayName,
+              focusNode: _nameFocus,
+              optionsBuilder: (value) => nameOptions(value.text, _usedNames),
+              onSelected: (_) => _nameEdited = true,
+              fieldViewBuilder: (context, controller, focusNode, _) => TextFormField(
+                controller: controller,
+                focusNode: focusNode,
+                decoration: const InputDecoration(labelText: 'Name'),
+                textCapitalization: TextCapitalization.words,
+                onChanged: (_) => _nameEdited = true,
+                validator: (s) => s == null || s.trim().isEmpty ? 'Enter a name' : null,
+              ),
+              optionsViewBuilder: (context, onSelected, options) => Align(
+                alignment: Alignment.topLeft,
+                child: Material(
+                  elevation: 4,
+                  color: Theme.of(context).colorScheme.surfaceContainerHigh,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: 240, maxWidth: MediaQuery.sizeOf(context).width - 32),
+                    child: ListView(
+                      padding: EdgeInsets.zero,
+                      shrinkWrap: true,
+                      children: [for (final n in options) ListTile(title: Text(n), onTap: () => onSelected(n))],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            TextFormField(
+              controller: _vendor,
+              decoration: const InputDecoration(labelText: 'Vendor (optional)'),
+            ),
+            InkWell(
+              onTap: () async {
+                final d = await showDatePicker(
+                  context: context,
+                  initialDate: _time,
+                  firstDate: DateTime(2000),
+                  lastDate: DateTime.now(),
+                );
+                if (d != null) setState(() => _time = DateTime(d.year, d.month, d.day, _time.hour, _time.minute));
+              },
+              child: InputDecorator(
+                decoration: const InputDecoration(labelText: 'Date', suffixIcon: Icon(Icons.calendar_today)),
+                child: Text(formatDate(_time)),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text('Category', style: Theme.of(context).textTheme.titleSmall),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final c in _categories)
+                  ChoiceChip(
+                    label: Text(c.name),
+                    selected: c.id == selected,
+                    onSelected: (_) => setState(() => _picked = c.id),
+                  ),
+                ActionChip(avatar: const Icon(Icons.add, size: 18), label: const Text('New'), onPressed: _newCategory),
+              ],
+            ),
+            const SizedBox(height: 16),
+            TextFormField(
+              controller: _note,
+              decoration: const InputDecoration(labelText: 'Note (optional)', border: OutlineInputBorder()),
+              textCapitalization: TextCapitalization.sentences,
+              minLines: 2,
+              maxLines: 5,
+            ),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Resolved'),
+              value: _resolved,
+              onChanged: (v) => setState(() => _resolved = v!),
+            ),
+            const SizedBox(height: 16),
+            FilledButton(onPressed: _save, child: const Text('Save')),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+Future<String?> askText(BuildContext context, String title, String initial, {String? prefix, String? hint}) {
+  final c = TextEditingController(text: initial);
+  return showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: TextField(
+        controller: c,
+        autofocus: true,
+        decoration: InputDecoration(prefixText: prefix, helperText: hint),
+        keyboardType: prefix == null ? TextInputType.text : const TextInputType.numberWithOptions(decimal: true),
+        onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+        TextButton(onPressed: () => Navigator.pop(ctx, c.text.trim()), child: const Text('OK')),
+      ],
+    ),
+  );
+}
