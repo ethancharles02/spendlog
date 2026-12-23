@@ -2,7 +2,9 @@ package io.github.ethancharles02.spendlog
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -16,16 +18,17 @@ import io.flutter.plugin.common.MethodChannel
 private const val PICK_FILE = 1
 private const val PICK_EMAIL = 2
 private const val SAVE_FILE = 3
+private const val ASK_NOTIFY = 4
 
 class MainActivity : FlutterActivity() {
     private var pendingPick: MethodChannel.Result? = null
     private var pendingEmail: MethodChannel.Result? = null
+    private var pendingNotify: MethodChannel.Result? = null
     private var pendingSave: Pair<MethodChannel.Result, String>? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         CardListener.openDb(this).close() // creates the table before Flutter reads it
-        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "platform").setMethodCallHandler { call, result ->
             when (call.method) {
                 "hasAccess" -> result.success(
@@ -54,6 +57,16 @@ class MainActivity : FlutterActivity() {
                     java.io.ByteArrayOutputStream().also { b.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
                 }.getOrNull())
                 "smsApps" -> result.success(CardListener.smsApps(this).toList())
+                // Asks to show notifications (Android 13 and later). Returns when the user answers.
+                "askPostNotifications" -> if (Build.VERSION.SDK_INT < 33 ||
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    result.success(null)
+                } else {
+                    pendingNotify?.success(null)
+                    pendingNotify = result
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), ASK_NOTIFY)
+                }
                 // Returns false if no app can open the link.
                 "openUrl" -> result.success(
                     try {
@@ -63,8 +76,23 @@ class MainActivity : FlutterActivity() {
                         false
                     }
                 )
+                // Opens the access switch of this app only (Android 11 and later), else the list of all apps.
                 "openSettings" -> {
-                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    val list = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        try {
+                            startActivity(
+                                Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
+                                    Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+                                    ComponentName(this, CardListener::class.java).flattenToString(),
+                                ),
+                            )
+                        } catch (e: ActivityNotFoundException) {
+                            startActivity(list)
+                        }
+                    } else {
+                        startActivity(list)
+                    }
                     result.success(null)
                 }
                 // Returns the picked file's text, or null if the user cancels.
@@ -101,6 +129,13 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != ASK_NOTIFY) return
+        pendingNotify?.success(null)
+        pendingNotify = null
     }
 
     @Deprecated("FlutterActivity still routes results here")

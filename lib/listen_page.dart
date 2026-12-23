@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'db.dart';
 import 'logic.dart';
-import 'main.dart' show InfoButton, platform;
+import 'main.dart' show InfoButton, askNotificationAccess, platform;
 import 'profile_page.dart' show openPanel;
 
 /// The apps whose notifications become purchases, each with the patterns that read them.
@@ -18,11 +18,20 @@ class ListenAppsPage extends StatefulWidget {
 class _ListenAppsPageState extends State<ListenAppsPage> {
   List<ListenApp> _apps = [];
   bool _listening = true;
+  bool _hasAccess = true;
+  late final _lifecycle = AppLifecycleListener(onResume: _load); // back from the access setting
 
   @override
   void initState() {
     super.initState();
+    _lifecycle;
     _load();
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -33,10 +42,12 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
     }
     final a = await listenApps();
     final off = await metaValue('listening_off') == 1;
+    final access = await platform.invokeMethod<bool>('hasAccess') ?? false;
     if (mounted) {
       setState(() {
         _apps = a;
         _listening = !off;
+        _hasAccess = access;
       });
     }
   }
@@ -166,6 +177,13 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
       body: ListView(
         padding: const EdgeInsets.only(bottom: 88),
         children: [
+          if (!_hasAccess)
+            ListTile(
+              leading: const Icon(Icons.notifications_off_outlined),
+              title: const Text('Notification access is off'),
+              subtitle: const Text('The app needs it to log card purchases.'),
+              trailing: FilledButton(onPressed: () => askNotificationAccess(context), child: const Text('Grant')),
+            ),
           SwitchListTile(
             title: const Text('Listen to notifications'),
             value: _listening,

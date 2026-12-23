@@ -177,7 +177,9 @@ Future<void> askNotificationAccess(BuildContext context) async {
       ],
     ),
   );
-  if (ok == true) await platform.invokeMethod('openSettings');
+  if (ok != true) return;
+  await platform.invokeMethod('askPostNotifications'); // for the notice of new purchases
+  await platform.invokeMethod('openSettings');
 }
 
 /// Opens the user's profile, then shows the app.

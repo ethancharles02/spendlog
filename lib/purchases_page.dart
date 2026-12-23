@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show AccountButton, askNotificationAccess, platform, shownTab;
+import 'main.dart' show AccountButton, shownTab;
 import 'month_bar.dart';
 
 enum PurchaseSort {
@@ -42,7 +42,6 @@ class PurchasesPage extends StatefulWidget {
 
 class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
   late final AppLifecycleListener _lifecycle;
-  bool _hasAccess = true;
   List<Purchase> _purchases = [];
   bool _loaded = false;
   String _profile = profileId; // the profile of the shown data
@@ -85,9 +84,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
     final Map<String, Vendor> v;
     final List<Category> c;
     final Map<(int, int), int> b;
-    final bool hasAccess;
     try {
-      hasAccess = await platform.invokeMethod<bool>('hasAccess') ?? false;
       await importNotifications();
       updateNotice();
       final read = widget.only?.load ?? () => purchases(month, periodEnd(month, false));
@@ -98,7 +95,6 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
     }
     if (!mounted || load != _loads) return;
     setState(() {
-      _hasAccess = hasAccess;
       _purchases = p;
       _loaded = true;
       _vendors = v;
@@ -250,13 +246,6 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
             : FloatingActionButton(tooltip: 'Add purchase', onPressed: () => _edit(null), child: const Icon(Icons.add)),
         body: Column(
           children: [
-            if (!_hasAccess && only == null)
-              ListTile(
-                tileColor: colors.errorContainer,
-                title: const Text('Notification access is off'),
-                subtitle: const Text('The app needs it to log card purchases.'),
-                trailing: FilledButton(onPressed: () => askNotificationAccess(context), child: const Text('Grant')),
-              ),
             Expanded(
               child: RefreshIndicator(
                 onRefresh: _load,
