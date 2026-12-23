@@ -1,23 +1,121 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
 import 'db.dart';
 import 'incomes_page.dart';
+import 'listen_page.dart';
 import 'logic.dart';
-import 'main.dart' show platform, shownTab;
+import 'main.dart' show Avatar, platform, pushPage;
 import 'purchases_page.dart' show askText, PurchasesPage;
 
 /// The profile on screen, sharing, and settings. Each settings entry opens its own page.
 /// Opens [page] in a pull-up sheet over most of the screen.
-Future<T?> openSheet<T>(BuildContext context, Widget page) => showModalBottomSheet<T>(
+/// Opens [page] from the right. A tap beside it or a swipe to the right closes it.
+Future<T?> openPanel<T>(BuildContext context, Widget page) => showGeneralDialog<T>(
   context: context,
-  isScrollControlled: true,
-  useSafeArea: true,
-  showDragHandle: true,
-  backgroundColor: Theme.of(context).scaffoldBackgroundColor, // no seam between the handle and the page
-  builder: (_) => FractionallySizedBox(heightFactor: 0.9, child: page),
+  barrierLabel: 'Close',
+  barrierColor: Colors.black54,
+  transitionDuration: const Duration(milliseconds: 250),
+  transitionBuilder: (_, _, _, child) => child, // the panel slides itself, below
+  pageBuilder: (ctx, animation, _) => Stack(
+    children: [
+      // Taps beside the panel close it only once it is open, so a double tap does not close it at once.
+      Positioned.fill(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            if (animation.isCompleted) Navigator.pop(ctx);
+          },
+        ),
+      ),
+      SlideTransition(
+        position: Tween(
+          begin: const Offset(1, 0),
+          end: Offset.zero,
+        ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
+        child: Align(
+          alignment: Alignment.centerRight,
+          child: _SlideToClose(
+            child: SizedBox(
+              width: MediaQuery.sizeOf(ctx).width * 0.9,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  // Off screen to the right. It covers the gap when a panel thrown open moves past its place.
+                  Positioned(
+                    top: 0,
+                    bottom: 0,
+                    left: MediaQuery.sizeOf(ctx).width * 0.9,
+                    width: MediaQuery.sizeOf(ctx).width * 0.5,
+                    child: ColoredBox(color: Theme.of(ctx).scaffoldBackgroundColor),
+                  ),
+                  Material(
+                    clipBehavior: Clip.antiAlias,
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: BorderRadius.horizontal(left: Radius.circular(16)),
+                    ),
+                    child: SafeArea(top: false, child: page), // above the navigation bar
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    ],
+  ),
 );
+
+/// Follows a finger that drags the panel to the right. A flick closes or reopens it by its direction;
+/// a slow release closes it past a third of its width. A closing panel keeps the speed of the finger.
+class _SlideToClose extends StatefulWidget {
+  const _SlideToClose({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_SlideToClose> createState() => _SlideToCloseState();
+}
+
+class _SlideToCloseState extends State<_SlideToClose> with SingleTickerProviderStateMixin {
+  late final _x = AnimationController.unbounded(vsync: this);
+  static const _spring = SpringDescription(mass: 1, stiffness: 500, damping: 45); // no bounce
+
+  void _end(double velocity) {
+    final width = context.size!.width;
+    final close = velocity.abs() > 300 ? velocity > 0 : _x.value > width / 3;
+    if (!close) {
+      _x.animateWith(SpringSimulation(_spring, _x.value, 0, velocity));
+      return;
+    }
+    final speed = velocity < 1500 ? 1500 : velocity; // pixels per second
+    _x.animateTo(width, duration: Duration(milliseconds: ((width - _x.value) / speed * 1000).round())).whenComplete(() {
+      // Back or a tap beside the panel can close it first.
+      if (mounted && ModalRoute.of(context)!.isCurrent) Navigator.pop(context);
+    });
+  }
+
+  @override
+  void dispose() {
+    _x.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    onHorizontalDragStart: (_) => _x.stop(), // a finger can catch a moving panel
+    onHorizontalDragUpdate: (d) => _x.value = (_x.value + d.delta.dx).clamp(0, double.infinity),
+    onHorizontalDragEnd: (d) => _end(d.primaryVelocity ?? 0),
+    onHorizontalDragCancel: () => _end(0),
+    child: AnimatedBuilder(
+      animation: _x,
+      builder: (_, child) => Transform.translate(offset: Offset(_x.value, 0), child: child),
+      child: widget.child,
+    ),
+  );
+}
 
 class ProfilePage extends StatefulWidget {
   const ProfilePage({super.key});
@@ -36,24 +134,25 @@ class _ProfilePageState extends State<ProfilePage> {
   @override
   void initState() {
     super.initState();
-    shownTab.addListener(_loadIfShown);
     _load();
   }
 
-  void _loadIfShown() {
-    if (shownTab.value == 3) _load();
-  }
-
-  @override
-  void dispose() {
-    shownTab.removeListener(_loadIfShown);
-    super.dispose();
+  /// The name and the verified email of an invite's sender, without the email twice when the name is the email.
+  String _sender(Invite i) {
+    final name = i.fromName.trim(), email = i.fromEmail;
+    if (email == null) return name.isEmpty ? 'Someone' : name;
+    return name.isEmpty || name == email ? email : '$name ($email)';
   }
 
   String _profileName(String id) {
     final p = _profiles.where((p) => p.id == id).firstOrNull;
-    return id == me || p == null ? 'Your profile' : "${p.name}'s profile";
+    if (id == me || p == null) return 'Your profile';
+    return p.name.trim().isEmpty ? 'Shared profile' : "${p.name}'s profile";
   }
+
+  /// The user's own Google picture; other people's profiles show the first letter of the name only.
+  Widget _avatar(Profile p) =>
+      Avatar(photo: p.id == me ? FirebaseAuth.instance.currentUser?.photoURL : null, name: p.name);
 
   Future<void> _pickProfile() async {
     final id = await showModalBottomSheet<String>(
@@ -70,8 +169,9 @@ class _ProfilePageState extends State<ProfilePage> {
             const ListTile(title: Text('Switch profile')),
             for (final p in _profiles)
               ListTile(
-                leading: Icon(p.id == profileId ? Icons.radio_button_checked : Icons.radio_button_unchecked),
+                leading: _avatar(p),
                 title: Text(_profileName(p.id)),
+                trailing: p.id == profileId ? const Icon(Icons.check) : null,
                 onTap: () => Navigator.pop(context, p.id),
               ),
           ],
@@ -81,7 +181,8 @@ class _ProfilePageState extends State<ProfilePage> {
     if (id == null || id == profileId) return;
     lastVendors = {}; // they belong to the profile that was open
     lastCategories = [];
-    setState(() => profileId = id);
+    await selectProfile(id);
+    setState(() {});
   }
 
   Future<void> _signOut() async {
@@ -133,7 +234,7 @@ class _ProfilePageState extends State<ProfilePage> {
       return;
     }
     if (!mounted) return;
-    if (!r.$1.any((p) => p.id == profileId)) profileId = me; // the owner stopped sharing it
+    if (!r.$1.any((p) => p.id == profileId)) selectProfile(me); // the owner stopped sharing it
     setState(() {
       _profiles = r.$1;
       _invites = r.$2;
@@ -143,13 +244,56 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _sendInvites() async {
-    final emails = await openSheet<List<String>>(
+    final emails = await openPanel<List<String>>(
       context,
       SharePage(skip: {myEmail, ..._people.values, for (final i in _sent) i.to}),
     );
     if (emails == null) return;
     await sendInvites(emails);
     _load();
+  }
+
+  /// Saves the purchases of a date range as a CSV file. The range starts as this year up to today.
+  Future<void> _export() async {
+    final now = DateTime.now();
+    final range = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2000),
+      lastDate: now,
+      initialDateRange: DateTimeRange(start: DateTime(now.year), end: now),
+      helpText: 'Purchases to export',
+      initialEntryMode: DatePickerEntryMode.input,
+    );
+    if (range == null) return;
+    String day(DateTime d) => d.toIso8601String().substring(0, 10);
+    String? message;
+    try {
+      final end = range.end;
+      final list = await purchases(range.start, DateTime(end.year, end.month, end.day + 1), server: true);
+      final (v, c) = (await vendors(), await categories());
+      list.sort((a, b) => a.time.compareTo(b.time));
+      final csv = toCsv([
+        ['Date', 'Name', 'Vendor', 'Category', 'Amount', 'Note', 'Resolved'],
+        for (final p in list)
+          [
+            day(p.time),
+            v[vendorKey(p.vendor)]?.displayName ?? p.vendor,
+            p.vendor,
+            c.where((c) => c.id == p.categoryId).firstOrNull?.name,
+            (p.cents / 100).toStringAsFixed(2),
+            p.note,
+            p.resolved ? 'yes' : 'no',
+          ],
+      ]);
+      final saved = await platform.invokeMethod<bool>('saveTextFile', {
+        'name': 'purchases ${day(range.start)} to ${day(end)}.csv',
+        'text': csv,
+      });
+      if (saved == true) message = 'Exported ${list.length} purchases.';
+    } catch (_) {
+      message = 'Could not export. Connect to the internet and try again.';
+    }
+    if (message != null && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _reload() async {
@@ -201,7 +345,7 @@ class _ProfilePageState extends State<ProfilePage> {
       leading: Icon(icon),
       title: Text(title),
       trailing: const Icon(Icons.chevron_right),
-      onTap: () => openSheet(context, page),
+      onTap: () => openPanel(context, page),
     );
     return Scaffold(
       appBar: AppBar(title: const Text('Profile')),
@@ -238,7 +382,7 @@ class _ProfilePageState extends State<ProfilePage> {
             for (final i in _invites)
               ListTile(
                 leading: const Icon(Icons.mail_outline),
-                title: Text('${i.fromName} wants to share their profile with you'),
+                title: Text('${_sender(i)} wants to share their profile with you'),
                 subtitle: Row(
                   children: [
                     TextButton(onPressed: () => _accept(i), child: const Text('Accept')),
@@ -254,7 +398,10 @@ class _ProfilePageState extends State<ProfilePage> {
               ),
             title('Selected profile'),
             ListTile(
-              leading: const Icon(Icons.account_circle_outlined),
+              leading: switch (_profiles.where((p) => p.id == profileId).firstOrNull) {
+                final p? => _avatar(p),
+                null => const Icon(Icons.account_circle_outlined),
+              },
               title: Text(_profileName(profileId)),
               subtitle: _profiles.length > 1 ? const Text('Tap to switch profile') : null,
               trailing: const Icon(Icons.unfold_more),
@@ -263,6 +410,11 @@ class _ProfilePageState extends State<ProfilePage> {
             title('Settings of this profile'),
             entry(Icons.category_outlined, 'Manage categories', const CategoriesPage()),
             entry(Icons.savings_outlined, 'Budgets and income', const BudgetSettingsPage()),
+            ListTile(
+              leading: const Icon(Icons.file_download_outlined),
+              title: const Text('Export to CSV'),
+              onTap: _export,
+            ),
             title('Sharing your profile'),
             ListTile(
               leading: const Icon(Icons.person_add_alt),
@@ -294,6 +446,8 @@ class _ProfilePageState extends State<ProfilePage> {
                   },
                 ),
               ),
+            title('This phone'),
+            entry(Icons.notifications_active_outlined, 'Notification listening', const ListenAppsPage()),
             const Divider(),
             ListTile(
               leading: const Icon(Icons.cloud_sync_outlined),
@@ -516,10 +670,7 @@ class _CategoriesPageState extends State<CategoriesPage> {
           );
     if (choice == null || !mounted) return;
     if (choice.id == c.id) {
-      await Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => PurchasesPage(only: (title: c.name, load: () => categoryPurchases(c.id)))),
-      );
+      await pushPage(context, PurchasesPage(only: (title: c.name, load: () => categoryPurchases(c.id))));
       return _delete(c); // Asks again with the purchases that are left.
     }
     try {

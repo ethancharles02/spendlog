@@ -18,6 +18,39 @@ final _at = RegExp(r'\bat\s+(.+?)(?:\s+on\s+[A-Z][a-z]+ \d{1,2}, \d{4}|$)', case
   return (cents: cents, vendor: vendor?.trim() ?? 'Unknown');
 }
 
+/// Reads an alert with the first matching pattern, like "A transaction of {amount} has been initiated at {vendor} on".
+/// Without {vendor}, the title is the vendor. Without patterns, [parseNotification] reads it.
+({int cents, String vendor})? parseAlert(String? title, String? text, List<String> patterns) {
+  if (patterns.isEmpty) return parseNotification(title, text);
+  for (final p in patterns) {
+    for (final s in [text, title]) {
+      final m = s == null ? null : patternRegExp(p).firstMatch(s);
+      final cents = m == null ? null : parseAmount(m.namedGroup('amount')!);
+      if (cents == null) continue;
+      final vendor = p.contains('{vendor}') ? m!.namedGroup('vendor')!.trim() : title?.trim() ?? '';
+      return (cents: cents, vendor: vendor.isEmpty ? 'Unknown' : vendor);
+    }
+  }
+  return null;
+}
+
+/// The words of [pattern] in order, with any spaces between them. {vendor} at the end takes the rest of the line.
+RegExp patternRegExp(String pattern) {
+  // A $ written before {amount} is part of the amount.
+  final p = pattern.trim().replaceAll(RegExp(r'\$\s*\{amount\}'), '{amount}');
+  return RegExp(
+    p
+            .split(RegExp(r'\s+'))
+            .map(RegExp.escape)
+            .join(r'\s+')
+            .replaceFirst(r'\{amount\}', r'(?<amount>[-−]?\$\s?-?\d[\d,]*(?:\.\d{2})?)')
+            .replaceFirst(r'\{vendor\}', p.endsWith('{vendor}') ? r'(?<vendor>[^\n]+)' : r'(?<vendor>[^\n]+?)') +
+        // The pattern ends at a word end: "at {vendor}." keeps "Amazon.com" whole.
+        r'(?!\w)',
+    caseSensitive: false,
+  );
+}
+
 /// Groups variants of one vendor: "STARBUCKS #1234" and "Starbucks 55" both give "starbucks".
 String vendorKey(String name) =>
     name.toLowerCase().replaceAll(RegExp("['’]"), '').replaceAll(RegExp(r'[^a-z]+'), ' ').trim();
@@ -81,6 +114,22 @@ typedef BankLine = ({DateTime date, String description, int cents});
 typedef CsvMapping = ({int date, int description, int amount, bool chargesNegative});
 
 /// RFC 4180 CSV: quoted fields may hold commas, newlines and doubled quotes. Blank rows are dropped.
+/// Writes [rows] as CSV. A field with a comma, a quote or a line break gets quotes.
+String toCsv(List<List<Object?>> rows) => rows
+    .map(
+      (r) => r
+          .map((v) {
+            // Spreadsheets run text that starts with = + @ as a formula. A ' in front keeps it text.
+            final s = switch ('${v ?? ''}') {
+              final t when t.startsWith(RegExp('[=+@\t\r]')) => "'$t",
+              final t => t,
+            };
+            return s.contains(RegExp('[",\n\r]')) ? '"${s.replaceAll('"', '""')}"' : s;
+          })
+          .join(','),
+    )
+    .join('\r\n');
+
 List<List<String>> parseCsv(String input) {
   final rows = <List<String>>[];
   var row = <String>[];

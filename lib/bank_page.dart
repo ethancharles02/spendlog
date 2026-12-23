@@ -3,8 +3,8 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show platform, shownTab;
-import 'purchases_page.dart' show PurchaseForm;
+import 'main.dart' show AccountButton, platform, pushPage, shownTab;
+import 'purchases_page.dart' show openPurchaseForm;
 
 /// Imports a bank CSV, lets the user confirm the matches, and lists the charges that match no purchase in the log.
 class BankPage extends StatefulWidget {
@@ -25,6 +25,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
   List<BankLine> _unmatched = [];
   List<(BankLine, Purchase)> _pairs = [];
   Map<String, Vendor> _vendors = {};
+  String? _matchedProfile; // the profile of the shown matches
 
   @override
   void initState() {
@@ -64,12 +65,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
   }
 
   Future<CsvMapping?> _chooseColumns(List<String> header, List<List<String>> data, CsvMapping? initial) async {
-    final m = await Navigator.push<CsvMapping>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ColumnsPage(header: header, data: data, initial: initial),
-      ),
-    );
+    final m = await pushPage<CsvMapping>(context, ColumnsPage(header: header, data: data, initial: initial));
     if (m != null) await saveCsvMapping(header, m);
     return m;
   }
@@ -83,22 +79,40 @@ class _BankPageState extends State<BankPage> with DragSelect {
 
   Future<void> _match() async {
     if (_mapping == null) return;
+    final profile = profileId;
+    if (_matchedProfile != null && _matchedProfile != profile) {
+      // Purchase ids of another profile mean nothing here.
+      setState(() {
+        _matchedProfile = null;
+        _offered.clear();
+        _rejected.clear();
+        selected.clear();
+      });
+    }
     final lines = bankLines(_data, _mapping!);
     // Matches are at most 3 days apart, so only purchases near the lines' dates are needed.
     final dates = [for (final l in lines) l.date]..sort();
-    final (logged, vendorMap) = (
-      dates.isEmpty
-          ? <Purchase>[]
-          : await purchases(dates.first.subtract(const Duration(days: 4)), dates.last.add(const Duration(days: 5))),
-      await vendors(),
-    );
+    final List<Purchase> logged;
+    final Map<String, Vendor> vendorMap;
+    try {
+      (logged, vendorMap) = (
+        dates.isEmpty
+            ? <Purchase>[]
+            : await purchases(dates.first.subtract(const Duration(days: 4)), dates.last.add(const Duration(days: 5))),
+        await vendors(),
+      );
+    } catch (e) {
+      if (loadFailed(e) && mounted) _match(); // the shared profile is gone: matches against the own one
+      return;
+    }
     final r = matchBank(lines, [
       for (final p in logged) (time: p.time, cents: p.cents),
     ], skip: (b, i) => _rejected.contains((b, logged[i].id)));
     final unmatched = r.unmatched..sort((a, b) => b.date.compareTo(a.date));
     final pairs = [for (final (b, i) in r.matched) (b, logged[i])]..sort((x, y) => y.$1.date.compareTo(x.$1.date));
-    if (!mounted) return;
+    if (!mounted || profile != profileId) return;
     setState(() {
+      _matchedProfile = profile;
       _lines = lines;
       _unmatched = unmatched;
       _pairs = pairs;
@@ -175,7 +189,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
   }
 
   Future<void> _add(BankLine b) async {
-    await Navigator.push(context, MaterialPageRoute(builder: (_) => PurchaseForm(draft: b)));
+    await openPurchaseForm(context, draft: b);
     _match();
   }
 
@@ -209,6 +223,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
               icon: const Icon(Icons.view_column_outlined),
               onPressed: _changeColumns,
             ),
+          const AccountButton(),
         ],
       ),
       bottomNavigationBar: toCheck.isEmpty
@@ -239,6 +254,8 @@ class _BankPageState extends State<BankPage> with DragSelect {
                 'The app lists the charges that are not in your log.',
               ),
             )
+          : _matchedProfile != profileId
+          ? const ListTile(title: Text('Matching…'))
           : selectionGestures(
               ListView(
                 key: selectionListKey,

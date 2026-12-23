@@ -120,7 +120,7 @@ class _IncomesPageState extends State<IncomesPage> {
         children: [
           ListTile(
             title: Text('Every month', style: primary),
-            subtitle: const Text('Change these on the Profile tab, in Budgets and income.'),
+            subtitle: const Text('Change these in the Profile menu, in Budgets and income.'),
           ),
           for (final i in defaults)
             ListTile(title: Text(i.note.isEmpty ? 'Income' : i.note), trailing: Text(dollars(i.cents))),

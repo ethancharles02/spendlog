@@ -34,8 +34,10 @@ service cloud.firestore {
     // invites/{sender uid}_{receiver email}
     match /invites/{id} {
       allow create: if signedIn()
-        && request.resource.data.keys().hasOnly(['from', 'fromName', 'to'])
+        && request.resource.data.keys().hasOnly(['from', 'fromName', 'fromEmail', 'to'])
         && request.resource.data.from == request.auth.uid
+        // The receiver sees this email, so it must be the sender's own.
+        && request.resource.data.fromEmail == email()
         && request.resource.data.fromName is string && request.resource.data.fromName.size() <= 254
         && request.resource.data.to is string && request.resource.data.to.size() <= 254
         && request.resource.data.to == request.resource.data.to.lower()

@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'incomes_page.dart';
 import 'logic.dart';
-import 'main.dart' show shownTab;
+import 'main.dart' show AccountButton, pushPage, shownTab;
 import 'month_bar.dart';
 import 'purchases_page.dart' show askText, PurchasesPage;
 
@@ -25,6 +25,8 @@ class _BudgetPageState extends State<BudgetPage> {
   Map<int?, int> _totals = {};
   Map<(int, int), int> _monthBudgets = {};
   List<Income> _incomes = [];
+  bool _loaded = false;
+  String _profile = profileId; // the profile of the shown data
 
   @override
   void initState() {
@@ -49,6 +51,12 @@ class _BudgetPageState extends State<BudgetPage> {
 
   Future<void> _load() async {
     final load = ++_loads;
+    if (_profile != profileId) {
+      setState(() {
+        _profile = profileId;
+        _loaded = false;
+      });
+    }
     final List<Category> c;
     final Map<int?, int> t;
     final Map<(int, int), int> b;
@@ -71,6 +79,7 @@ class _BudgetPageState extends State<BudgetPage> {
       _totals = t;
       _monthBudgets = b;
       _incomes = i;
+      _loaded = true;
     });
   }
 
@@ -129,52 +138,44 @@ class _BudgetPageState extends State<BudgetPage> {
     );
 
     return Scaffold(
-      appBar: AppBar(title: bar.title, actions: bar.actions),
-      body: RefreshIndicator(
-        onRefresh: _load,
-        child: ListView(
-          children: [
-            ListTile(
-              title: Text(dollars(spent), style: text.headlineMedium),
-              subtitle: Text(
-                budget > 0 ? 'spent of ${dollars(budget)} budgeted' : 'spent. Set default budgets on the Profile tab',
+      appBar: AppBar(title: bar.title, actions: [...bar.actions, const AccountButton()]),
+      body: !_loaded
+          // Pull down to try again if the load failed.
+          ? RefreshIndicator(
+              onRefresh: _load,
+              child: ListView(children: const [ListTile(title: Text('Loading budget…'))]),
+            )
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: ListView(
+                children: [
+                  ListTile(
+                    title: Text(dollars(spent), style: text.headlineMedium),
+                    subtitle: Text(
+                      budget > 0
+                          ? 'spent of ${dollars(budget)} budgeted'
+                          : 'spent. Set default budgets in the Profile menu',
+                    ),
+                  ),
+                  _incomeTile(spent),
+                  if (uncategorized != 0)
+                    ListTile(
+                      leading: Icon(Icons.help_outline, color: colors.error),
+                      title: const Text('Uncategorized'),
+                      subtitle: const Text('Tap to pick categories'),
+                      trailing: Text('${dollars(uncategorized)} spent', style: text.titleMedium),
+                      onTap: () => _openList('Uncategorized', null),
+                    ),
+                  const Divider(),
+                  for (final c in shown) _categoryTile(c, _totals[c.id] ?? 0),
+                  if (hidden.isNotEmpty)
+                    ExpansionTile(
+                      title: Text('No spending (${hidden.length})'),
+                      children: [for (final c in hidden) _categoryTile(c, 0)],
+                    ),
+                ],
               ),
             ),
-            _incomeTile(spent),
-            if (uncategorized != 0)
-              ListTile(
-                leading: Icon(Icons.help_outline, color: colors.error),
-                title: const Text('Uncategorized'),
-                subtitle: const Text('Tap to pick categories'),
-                trailing: Text('${dollars(uncategorized)} spent', style: text.titleMedium),
-                onTap: () async {
-                  await Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => PurchasesPage(
-                        only: (
-                          title: 'Uncategorized',
-                          load: () async => [
-                            for (final p in await purchases(_month, periodEnd(_month, _wholeYear)))
-                              if (p.categoryId == null) p,
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                  _load();
-                },
-              ),
-            const Divider(),
-            for (final c in shown) _categoryTile(c, _totals[c.id] ?? 0),
-            if (hidden.isNotEmpty)
-              ExpansionTile(
-                title: Text('No spending (${hidden.length})'),
-                children: [for (final c in hidden) _categoryTile(c, 0)],
-              ),
-          ],
-        ),
-      ),
     );
   }
 
@@ -199,10 +200,27 @@ class _BudgetPageState extends State<BudgetPage> {
       onTap: _wholeYear
           ? null
           : () async {
-              await Navigator.push(context, MaterialPageRoute(builder: (_) => IncomesPage(month: _month)));
+              await pushPage(context, IncomesPage(month: _month));
               _load();
             },
     );
+  }
+
+  /// Shows the purchases of one category, or of no category, in the shown period.
+  Future<void> _openList(String title, int? categoryId) async {
+    await pushPage(
+      context,
+      PurchasesPage(
+        only: (
+          title: title,
+          load: () async => [
+            for (final p in await purchases(_month, periodEnd(_month, _wholeYear)))
+              if (p.categoryId == categoryId) p,
+          ],
+        ),
+      ),
+    );
+    _load();
   }
 
   Widget _categoryTile(Category c, int spent) {
@@ -211,9 +229,20 @@ class _BudgetPageState extends State<BudgetPage> {
     final over = budget != null && spent > budget;
     return ListTile(
       title: Text(c.name),
-      trailing: Text(
-        budget == null ? '${dollars(spent)} spent' : '${dollars(spent)} / ${dollars(budget)}',
-        style: over ? TextStyle(color: colors.error, fontWeight: FontWeight.bold) : null,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            budget == null ? '${dollars(spent)} spent' : '${dollars(spent)} / ${dollars(budget)}',
+            style: over ? TextStyle(color: colors.error, fontWeight: FontWeight.bold) : null,
+          ),
+          if (!_wholeYear)
+            IconButton(
+              tooltip: 'Budget of this month',
+              icon: const Icon(Icons.edit_outlined),
+              onPressed: () => _editBudget(c),
+            ),
+        ],
       ),
       subtitle: budget == null
           ? null
@@ -233,7 +262,7 @@ class _BudgetPageState extends State<BudgetPage> {
                 ),
               ],
             ),
-      onTap: _wholeYear ? null : () => _editBudget(c),
+      onTap: () => _openList(c.name, c.id),
     );
   }
 }

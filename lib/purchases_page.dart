@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show platform, shownTab;
+import 'main.dart' show AccountButton, platform, shownTab;
 import 'month_bar.dart';
 
 enum PurchaseSort {
@@ -45,6 +45,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
   bool _hasAccess = true;
   List<Purchase> _purchases = [];
   bool _loaded = false;
+  String _profile = profileId; // the profile of the shown data
   Map<String, Vendor> _vendors = {};
   List<Category> _categories = [];
   Map<(int, int), int> _monthBudgets = {};
@@ -72,6 +73,13 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
 
   Future<void> _load() async {
     final load = ++_loads;
+    if (_profile != profileId) {
+      setState(() {
+        _profile = profileId;
+        _purchases = [];
+        _loaded = false;
+      });
+    }
     final month = _month;
     final List<Purchase> p;
     final Map<String, Vendor> v;
@@ -100,9 +108,8 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
   }
 
   Future<void> _edit(Purchase? p) async {
-    if (p != null && !p.seen) await markSeen(p.id);
-    if (!mounted) return;
-    await Navigator.push(context, MaterialPageRoute(builder: (_) => PurchaseForm(purchase: p)));
+    if (p != null && !p.seen) markSeen(p.id);
+    await openPurchaseForm(context, purchase: p);
     _load();
   }
 
@@ -195,6 +202,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                         CheckedPopupMenuItem(value: s, checked: s == _sort, child: Text(s.label)),
                     ],
                   ),
+                  if (only == null) const AccountButton(),
                 ],
               ),
         floatingActionButton: only != null || selected.isNotEmpty
@@ -330,6 +338,16 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
 }
 
 /// Adds a purchase (when [purchase] is null, optionally pre-filled from [draft]) or edits one.
+/// Opens the purchase form as a large dialog in the middle of the screen.
+Future<void> openPurchaseForm(BuildContext context, {Purchase? purchase, BankLine? draft}) => showDialog(
+  context: context,
+  builder: (_) => Dialog(
+    insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 32),
+    clipBehavior: Clip.antiAlias,
+    child: PurchaseForm(purchase: purchase, draft: draft),
+  ),
+);
+
 class PurchaseForm extends StatefulWidget {
   const PurchaseForm({super.key, this.purchase, this.draft});
   final Purchase? purchase;
@@ -445,6 +463,7 @@ class _PurchaseFormState extends State<PurchaseForm> {
     final selected = _picked ?? _suggested;
     return Scaffold(
       appBar: AppBar(
+        leading: const CloseButton(),
         title: Text(widget.purchase == null ? 'Add purchase' : 'Edit purchase'),
         actions: [
           if (widget.purchase != null)

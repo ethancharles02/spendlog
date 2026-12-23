@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One-color copy of the icon, which Android tints for themed icons. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M55.70,27.05 A27,27 0 0 1 72.62,73.55 L66.17,65.86 A17,17 0 0 0 55.70,37.09 Z" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="M70.02,75.73 A27,27 0 0 1 31.51,68.95 L40.20,63.93 A17,17 0 0 0 63.57,68.05 Z" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="M29.81,66.00 A27,27 0 0 1 32.27,37.98 L39.95,44.43 A17,17 0 0 0 38.50,60.99 Z" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="M34.45,35.38 A27,27 0 0 1 52.30,27.05 L52.30,37.09 A17,17 0 0 0 42.14,41.83 Z" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="M59.5,47.5 C58,45.6 56.3,45 54,45 C50.6,45 48.6,47 48.6,49.4 C48.6,52.4 51.6,53.3 54,54 C56.4,54.7 59.4,55.6 59.4,58.6 C59.4,61 57.4,63 54,63 C51.6,63 49.9,62.4 48.4,60.5 M54,41.5 L54,45 M54,63 L54,66.5" android:strokeColor="#FFFFFFFF" android:strokeWidth="3.2" android:strokeLineCap="round" />
+</vector>

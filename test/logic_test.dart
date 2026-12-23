@@ -1,4 +1,4 @@
-import 'package:finance_viewer/logic.dart';
+import 'package:spendlog/logic.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -16,6 +16,30 @@ void main() {
     const discover =
         'As You Requested \nA transaction of \$4.50 has been initiated at COFFEE SHOP #12 on January 5, 2026. Tap to view.  ';
     expect(parseNotification('Purchase Alert', discover), (cents: 450, vendor: 'COFFEE SHOP #12'));
+  });
+
+  test('parseAlert', () {
+    const discover =
+        'As You Requested \nA transaction of \$4.50 has been initiated at COFFEE SHOP #12 on January 5, 2026. Tap to view.';
+    const pattern = 'A transaction of {amount} has been initiated at {vendor} on';
+    expect(parseAlert('Purchase Alert', discover, [pattern]), (cents: 450, vendor: 'COFFEE SHOP #12'));
+    expect(parseAlert('Purchase Alert', r'Your payment of $50.00 was received.', [pattern]), null);
+    // A second pattern, and a pattern without {vendor}: the title is the vendor.
+    expect(parseAlert('Starbucks', r'$4.50 with Visa', [pattern, '{amount} with']), (cents: 450, vendor: 'Starbucks'));
+    expect(parseAlert('Bank', r'Spent $1,234.56 at Best Buy', [r'spent $ {amount} at {vendor}']), (
+      cents: 123456,
+      vendor: 'Best Buy',
+    ));
+    expect(parseAlert('Bank', r'Refund of -$3.00 from Shop (A.B)', ['refund of {amount} from {vendor}']), (
+      cents: -300,
+      vendor: 'Shop (A.B)',
+    ));
+    // The text after {vendor} must end at a word end, so a dot or a short word inside the vendor does not cut it.
+    expect(parseAlert('Bank', r'Spent $5.00 at Amazon.com. Tap', ['spent {amount} at {vendor}.']), (
+      cents: 500,
+      vendor: 'Amazon.com',
+    ));
+    expect(parseAlert('Starbucks', r'$4.50 with Visa', []), (cents: 450, vendor: 'Starbucks'));
   });
 
   test('vendorKey', () {
@@ -57,6 +81,22 @@ void main() {
 }
 
 void csvTests() {
+  test('toCsv', () {
+    final rows = [
+      ['Date', 'Name', 'Note'],
+      ['2026-12-01', 'Joe\'s, "Diner"', 'line 1\nline 2'],
+      ['2026-12-02', 'Shell', ''],
+    ];
+    expect(toCsv(rows).split('\r\n').first, 'Date,Name,Note');
+    expect(parseCsv(toCsv(rows)), rows);
+    expect(
+      toCsv([
+        ['=1+1', '@x', '-5.00'],
+      ]),
+      "'=1+1,'@x,-5.00",
+    ); // formulas stay text, negative amounts stay numbers
+  });
+
   test('periodIncome', () {
     final incomes = <Income>[
       (id: 1, month: null, cents: 4000, note: 'Salary'),

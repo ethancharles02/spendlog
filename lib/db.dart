@@ -21,6 +21,12 @@ late String profileId;
 
 String get myEmail => FirebaseAuth.instance.currentUser!.email!.toLowerCase();
 
+/// The user's name as others see it. Google can give an empty name, so the email stands in.
+String get myName {
+  final name = FirebaseAuth.instance.currentUser!.displayName?.trim() ?? '';
+  return name.isEmpty ? myEmail : name;
+}
+
 typedef Purchase = ({
   int id,
   int cents,
@@ -33,8 +39,11 @@ typedef Purchase = ({
   bool seen,
 });
 typedef Category = ({int id, String name, int? budgetCents});
+
 typedef Profile = ({String id, String name});
-typedef Invite = ({String from, String fromName, String to});
+
+/// [fromEmail] is checked by the security rules, so the receiver can trust it. Old invites do not have it.
+typedef Invite = ({String from, String fromName, String? fromEmail, String to});
 
 const _defaultCategories = [
   'Groceries',
@@ -51,7 +60,7 @@ const _defaultCategories = [
 Future<void> openDb() async {
   db = await openDatabase(
     '${await getDatabasesPath()}/finance.db',
-    version: 7,
+    version: 10,
     onCreate: (db, _) async {
       await _v1(db);
       await _v2(db);
@@ -60,6 +69,9 @@ Future<void> openDb() async {
       await _v5(db);
       await _v6(db);
       await _v7(db);
+      await _v8(db);
+      await _v9(db);
+      await _v10(db);
     },
     onUpgrade: (db, from, _) async {
       if (from < 2) await _v2(db);
@@ -68,6 +80,9 @@ Future<void> openDb() async {
       if (from < 5) await _v5(db);
       if (from < 6) await _v6(db);
       if (from < 7) await _v7(db);
+      if (from < 8) await _v8(db);
+      if (from < 9) await _v9(db);
+      if (from < 10) await _v10(db);
     },
   );
 }
@@ -107,6 +122,85 @@ Future<void> _v6(Database db) => db.execute(
 Future<void> _v7(Database db) => db.execute(
   'CREATE TABLE incomes (id INTEGER PRIMARY KEY, month INTEGER, cents INTEGER NOT NULL, note TEXT NOT NULL)',
 );
+
+Future<void> _v8(Database db) => db.execute('CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+
+// The apps that CardListener.kt listens to, and the patterns that read their alerts. These stay on the phone.
+Future<void> _v9(Database db) async {
+  await db.execute('CREATE TABLE listen_apps (package TEXT PRIMARY KEY, label TEXT NOT NULL)');
+  await db.execute(
+    'CREATE TABLE listen_patterns (id INTEGER PRIMARY KEY, package TEXT NOT NULL, pattern TEXT NOT NULL)',
+  );
+  const discover = 'com.discoverfinancial.mobile';
+  await db.insert('listen_apps', {'package': discover, 'label': 'Discover'});
+  await db.insert('listen_patterns', {
+    'package': discover,
+    'pattern': 'A transaction of {amount} has been initiated at {vendor} on',
+  });
+}
+
+// An app that is turned off keeps its patterns.
+Future<void> _v10(Database db) => db.execute('ALTER TABLE listen_apps ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1');
+
+typedef ListenApp = ({String package, String label, bool enabled, List<({int id, String pattern})> patterns});
+
+Future<List<ListenApp>> listenApps() async {
+  final apps = await db.query('listen_apps', orderBy: 'label COLLATE NOCASE');
+  final patterns = await db.query('listen_patterns', orderBy: 'id');
+  return [
+    for (final a in apps)
+      (
+        package: a['package'] as String,
+        label: a['label'] as String,
+        enabled: a['enabled'] == 1,
+        patterns: [
+          for (final p in patterns)
+            if (p['package'] == a['package']) (id: p['id'] as int, pattern: p['pattern'] as String),
+        ],
+      ),
+  ];
+}
+
+Future<void> addListenApp(String package, String label) =>
+    db.insert('listen_apps', {'package': package, 'label': label}, conflictAlgorithm: ConflictAlgorithm.ignore);
+
+Future<void> setListenAppEnabled(String package, bool on) =>
+    db.update('listen_apps', {'enabled': on ? 1 : 0}, where: 'package = ?', whereArgs: [package]);
+
+Future<void> deleteListenApp(String package) => db.transaction((t) async {
+  await t.delete('listen_patterns', where: 'package = ?', whereArgs: [package]);
+  await t.delete('listen_apps', where: 'package = ?', whereArgs: [package]);
+});
+
+Future<void> savePattern(String package, int? id, String pattern) => id == null
+    ? db.insert('listen_patterns', {'package': package, 'pattern': pattern})
+    : db.update('listen_patterns', {'pattern': pattern}, where: 'id = ?', whereArgs: [id]);
+
+Future<void> deletePattern(int id) => db.delete('listen_patterns', where: 'id = ?', whereArgs: [id]);
+
+/// The newest saved notification of [package], to write a pattern against.
+Future<({String? title, String? text})?> lastAlert(String package) async {
+  final r = (await db.query(
+    'raw_notifications',
+    where: 'package = ?',
+    whereArgs: [package],
+    orderBy: 'id DESC',
+    limit: 1,
+  )).firstOrNull;
+  return r == null ? null : (title: r['title'] as String?, text: (r['big_text'] ?? r['text']) as String?);
+}
+
+Future<String?> _pref(String key) async =>
+    (await db.query('prefs', where: 'key = ?', whereArgs: [key])).firstOrNull?['value'] as String?;
+
+Future<void> _setPref(String key, String value) =>
+    db.insert('prefs', {'key': key, 'value': value}, conflictAlgorithm: ConflictAlgorithm.replace);
+
+/// Opens [id] and remembers it, so the next start of the app opens it again.
+Future<void> selectProfile(String id) async {
+  profileId = id;
+  await _setPref('profile_$me', id);
+}
 
 DocumentReference<Map<String, dynamic>> _profile(String id) => _fs.collection('profiles').doc(id);
 
@@ -168,7 +262,7 @@ Future<void> clearForSignOut() async {
 bool loadFailed(Object e) {
   debugPrint('Load failed: $e');
   if (e is! FirebaseException || e.code != 'permission-denied' || profileId == me) return false;
-  profileId = me;
+  selectProfile(me);
   return true;
 }
 
@@ -241,10 +335,23 @@ Future<void> startSession(User user) async {
   // Found in the phone's copy: opens at once, also offline. Not found there: only the server can say it is new.
   final cached = await _profile(me)
       .get(const GetOptions(source: Source.cache))
-      .then((d) => d.exists, onError: (_) => false);
-  if (cached || (await _profile(me).get()).exists) return;
+      .then<DocumentSnapshot<Map<String, dynamic>>?>((d) => d.exists ? d : null, onError: (_) => null);
+  final profile = cached ?? await _profile(me).get();
+  if (profile.exists) {
+    // Profiles made before myName existed can have an empty name, which others would see.
+    // Pictures are not shared: removes one that an earlier build saved.
+    final data = profile.data()!;
+    final changes = {
+      if ((data['name'] as String? ?? '').trim().isEmpty) 'name': myName,
+      if (data.containsKey('photo')) 'photo': FieldValue.delete(),
+    };
+    if (changes.isNotEmpty) _send([(b) => b.update(_profile(me), changes)]);
+    // The profile selected last time. If it is no longer shared, its first read fails and the own profile opens.
+    profileId = await _pref('profile_$me') ?? me;
+    return;
+  }
   await _uploadLocal({
-    'name': user.displayName ?? myEmail,
+    'name': myName,
     'members': [me],
     'emails': {me: myEmail},
   });
@@ -293,17 +400,21 @@ Future<void> _uploadLocal(Map<String, Object> profile) async {
   });
 }
 
-/// Turns raw notifications captured since the last run into purchases of the user's own profile.
+/// Turns raw notifications captured since the last run into purchases of the selected profile.
 /// Each raw row is read once, so deleting a purchase does not bring it back.
 Future<void> importNotifications() async {
   final last = await metaValue('last_raw_id') ?? 0;
   final rows = await db.query('raw_notifications', where: 'id > ?', whereArgs: [last], orderBy: 'id');
   if (rows.isEmpty) return;
-  _send([
+  final patterns = {
+    for (final a in await listenApps()) a.package: [for (final p in a.patterns) p.pattern],
+  };
+  List<void Function(WriteBatch)> ops(String profile) => [
     for (final r in rows)
-      if (parseNotification(r['title'] as String?, (r['big_text'] ?? r['text']) as String?) case final p?)
+      if (parseAlert(r['title'] as String?, (r['big_text'] ?? r['text']) as String?, patterns[r['package']] ?? [])
+          case final p?)
         // The post time is the id, so two imports that run at the same time write one purchase.
-        (b) => b.set(_col('purchases', me).doc('${r['posted_at']}'), {
+        (b) => b.set(_col('purchases', profile).doc('${r['posted_at']}'), {
           'cents': p.cents,
           'vendor': p.vendor,
           'time': r['posted_at'],
@@ -313,13 +424,31 @@ Future<void> importNotifications() async {
           'resolved': false,
           'seen': false,
         }),
-  ]);
+  ];
+  final target = profileId;
+  _write(ops(target)).then((sent) {
+    // A profile that is no longer shared refuses the write. These purchases go to the own profile instead.
+    if (sent || target == me) return;
+    _send(ops(me));
+    selectProfile(me);
+  });
   await setMeta('last_raw_id', rows.last['id'] as int);
 }
 
-/// Counts the new purchases of the user's own profile for the Kotlin notification, then updates it.
+/// Sends new card purchases to the cloud while the app is closed. Offline, Firestore keeps them and sends them later.
+Future<void> uploadPurchases() async {
+  final user = await FirebaseAuth.instance.authStateChanges().first;
+  if (user == null) return;
+  me = user.uid;
+  profileId = await _pref('profile_$me') ?? me;
+  await importNotifications();
+  await _fs.waitForPendingWrites().timeout(const Duration(seconds: 30), onTimeout: () {});
+  await updateNotice();
+}
+
+/// Counts the new purchases of the selected profile for the Kotlin notification, then updates it.
 Future<void> updateNotice() async {
-  final unseen = await _read(_col('purchases', me).where('seen', isEqualTo: false).get);
+  final unseen = await _read(_col('purchases').where('seen', isEqualTo: false).get);
   await setMeta('unseen', unseen.size);
   await platform.invokeMethod('updateNotice');
 }
@@ -340,15 +469,15 @@ Purchase _purchase(DocumentSnapshot<Map<String, dynamic>> d) {
 }
 
 /// Purchases from [from] (included) to [to] (excluded).
-Future<List<Purchase>> purchases(DateTime from, DateTime to) async => [
-  for (final d in (await _read(
-    _col('purchases')
-        .where('time', isGreaterThanOrEqualTo: from.millisecondsSinceEpoch)
-        .where('time', isLessThan: to.millisecondsSinceEpoch)
-        .get,
-  )).docs)
-    _purchase(d),
-];
+/// With [server], only the server answers, so a list that must be complete cannot miss months
+/// that the phone's copy does not have.
+Future<List<Purchase>> purchases(DateTime from, DateTime to, {bool server = false}) async {
+  final q = _col('purchases')
+      .where('time', isGreaterThanOrEqualTo: from.millisecondsSinceEpoch)
+      .where('time', isLessThan: to.millisecondsSinceEpoch);
+  final s = server ? await q.get(_server).timeout(const Duration(seconds: 10)) : await _read(q.get);
+  return [for (final d in s.docs) _purchase(d)];
+}
 
 Future<List<Purchase>> categoryPurchases(int categoryId) async => [
   for (final d in (await _read(_col('purchases').where('categoryId', isEqualTo: categoryId).get)).docs) _purchase(d),
@@ -512,8 +641,12 @@ Future<void> removeAccess(String uid) async => _send([
   }),
 ]);
 
-Invite _invite(DocumentSnapshot<Map<String, dynamic>> d) =>
-    (from: d['from'] as String, fromName: d['fromName'] as String, to: d['to'] as String);
+Invite _invite(DocumentSnapshot<Map<String, dynamic>> d) => (
+  from: d['from'] as String,
+  fromName: d['fromName'] as String,
+  fromEmail: d.data()?['fromEmail'] as String?,
+  to: d['to'] as String,
+);
 
 Future<List<Invite>> invitesToMe() async => [
   for (final d in (await _read(_fs.collection('invites').where('to', isEqualTo: myEmail).get)).docs) _invite(d),
@@ -529,11 +662,7 @@ DocumentReference<Map<String, dynamic>> _inviteDoc(String from, String to) =>
 /// One write for all emails: offline, two writes started at the same moment are not both kept on the phone.
 Future<void> sendInvites(List<String> emails) async => _send([
   for (final email in emails)
-    (b) => b.set(_inviteDoc(me, email), {
-      'from': me,
-      'fromName': FirebaseAuth.instance.currentUser!.displayName ?? myEmail,
-      'to': email,
-    }),
+    (b) => b.set(_inviteDoc(me, email), {'from': me, 'fromName': myName, 'fromEmail': myEmail, 'to': email}),
 ]);
 
 /// Deletes an invite: the receiver declines it, or the sender takes it back.

@@ -1,4 +1,4 @@
-package io.github.ethancharles02.finance_viewer
+package io.github.ethancharles02.spendlog
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -10,23 +10,34 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
+import android.os.Handler
+import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import io.flutter.FlutterInjector
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.dart.DartExecutor
+import io.flutter.plugin.common.MethodChannel
 
 class CardListener : NotificationListenerService() {
+    private var engine: FlutterEngine? = null // runs uploadInBackground() in main.dart
+    private var again = false // an alert came while the engine ran
+
     // Also saves the alerts that were posted while the listener was off. The UNIQUE key skips duplicates.
     override fun onListenerConnected() = activeNotifications.orEmpty().forEach(::onNotificationPosted)
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         val debug = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         // Debug builds also accept `adb shell cmd notification post`, for testing without a purchase.
-        if (sbn.packageName !in PACKAGES && !(debug && sbn.packageName == "com.android.shell")) return
+        if (sbn.packageName !in packages() && !(debug && sbn.packageName == "com.android.shell")) return
         // Android adds an empty summary when an app shows several notifications.
         if (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
         val extras = sbn.notification.extras
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+        // Like the parser, only an alert with a dollar amount can be a purchase. Other notifications are not kept.
+        if (listOf(title, text, bigText).none { it?.contains('$') == true }) return
         val id = openDb(this).use {
             it.insertWithOnConflict("raw_notifications", null, ContentValues().apply {
                 put("package", sbn.packageName)
@@ -37,12 +48,68 @@ class CardListener : NotificationListenerService() {
                 put("posted_at", sbn.postTime)
             }, SQLiteDatabase.CONFLICT_IGNORE)
         }
-        // Like the parser, only an alert with a dollar amount can be a purchase.
-        if (id != -1L && listOf(title, text, bigText).any { it?.contains('$') == true }) updateNotice(this, alert = true)
+        if (id != -1L) {
+            updateNotice(this, alert = true)
+            upload()
+        }
+    }
+
+    // Sends new purchases to the cloud without the app's screen, with the Dart code of the app.
+    private fun upload() {
+        if (engine != null) {
+            again = true
+            return
+        }
+        val loader = FlutterInjector.instance().flutterLoader()
+        loader.startInitialization(applicationContext)
+        loader.ensureInitializationComplete(applicationContext, null)
+        val e = FlutterEngine(applicationContext)
+        engine = e
+        MethodChannel(e.dartExecutor.binaryMessenger, "platform").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "updateNotice" -> {
+                    updateNotice(this, alert = false)
+                    result.success(null)
+                }
+                "done" -> {
+                    result.success(null)
+                    Handler(Looper.getMainLooper()).post { finish(e) }
+                }
+                else -> result.notImplemented()
+            }
+        }
+        e.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint(loader.findAppBundlePath(), "uploadInBackground"))
+        // If the Dart code hangs, later alerts must still be able to start an upload.
+        Handler(Looper.getMainLooper()).postDelayed({ finish(e) }, 60_000)
+    }
+
+    private fun finish(e: FlutterEngine) {
+        if (engine !== e) return
+        e.destroy()
+        engine = null
+        if (again) {
+            again = false
+            upload()
+        }
+    }
+
+    // The apps turned on in the app, or none when listening is off.
+    private fun packages(): Set<String> = runCatching {
+        openDb(this).use { db ->
+            db.rawQuery(
+                "SELECT package FROM listen_apps WHERE enabled = 1 AND " +
+                    "NOT EXISTS (SELECT 1 FROM meta WHERE key = 'listening_off' AND value = 1)",
+                null,
+            ).use { c ->
+                buildSet { while (c.moveToNext()) add(c.getString(0)) }
+            }
+        }
+    }.getOrElse {
+        // Before the app makes its tables, only Discover. Any other error captures nothing, so a switch that is off stays off.
+        if (it.message?.contains("no such") == true) setOf("com.discoverfinancial.mobile") else emptySet()
     }
 
     companion object {
-        val PACKAGES = setOf("com.discoverfinancial.mobile")
 
         private const val NOTICE_ID = 1
 
