@@ -25,6 +25,7 @@ Future<void> main() async {
   await openDb();
   runApp(
     MaterialApp(
+      navigatorKey: _navigator,
       title: 'Spendlog',
       theme: ThemeData(colorSchemeSeed: Colors.teal),
       darkTheme: ThemeData(colorSchemeSeed: Colors.teal, brightness: Brightness.dark),
@@ -32,9 +33,35 @@ Future<void> main() async {
         stream: FirebaseAuth.instance.authStateChanges(),
         builder: (context, snap) => switch (snap.data) {
           _ when snap.connectionState == ConnectionState.waiting => const Scaffold(),
-          null => const SignInPage(),
+          null => () {
+            // After sign-out or account deletion, the Profile menu and other pages must close.
+            WidgetsBinding.instance.addPostFrameCallback((_) => _navigator.currentState?.popUntil((r) => r.isFirst));
+            return const SignInPage();
+          }(),
           final user => Session(key: ValueKey(user.uid), user: user),
         },
+      ),
+    ),
+  );
+}
+
+final _navigator = GlobalKey<NavigatorState>();
+
+/// An ⓘ button that shows the help of a page or a field, so the help stays out of the way.
+class InfoButton extends StatelessWidget {
+  const InfoButton(this.text, {super.key});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+    tooltip: 'More information',
+    icon: const Icon(Icons.info_outline),
+    onPressed: () => showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        content: Text(text),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('OK'))],
       ),
     ),
   );
@@ -84,25 +111,73 @@ class _SignInPageState extends State<SignInPage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Sign-in failed: $error')));
   }
 
+  /// The button as Google's branding guidelines describe it: the "G" logo and the colors of the theme.
+  Widget _googleButton(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(
+        backgroundColor: dark ? const Color(0xFF131314) : Colors.white,
+        foregroundColor: dark ? const Color(0xFFE3E3E3) : const Color(0xFF1F1F1F),
+        side: BorderSide(color: dark ? const Color(0xFF8E918F) : const Color(0xFF747775)),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      ),
+      icon: _busy
+          ? const SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2))
+          : Image.asset('assets/google_g.png', width: 20, height: 20),
+      label: Text(_busy ? 'Signing in…' : 'Sign in with Google'),
+      onPressed: _busy ? null : () => _signIn(context),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
     body: Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text('Spendlog', style: Theme.of(context).textTheme.headlineMedium),
-          const SizedBox(height: 24),
-          FilledButton.icon(
-            icon: _busy
-                ? const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.login),
-            label: Text(_busy ? 'Signing in…' : 'Sign in with Google'),
-            onPressed: _busy ? null : () => _signIn(context),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Image.asset('assets/spendlog_icon.png', width: 48, height: 48),
+              const SizedBox(width: 12),
+              Text('Spendlog', style: Theme.of(context).textTheme.headlineMedium),
+            ],
           ),
+          const SizedBox(height: 24),
+          _googleButton(context),
+          const SizedBox(height: 8),
+          TextButton(onPressed: openPrivacyPolicy, child: const Text('Privacy policy')),
         ],
       ),
     ),
   );
+}
+
+const privacyUrl = 'https://ethancharles02.github.io/finance_viewer/privacy.html';
+
+Future<void> openPrivacyPolicy() => platform.invokeMethod('openUrl', privacyUrl);
+
+/// Tells what the app does with notifications, as Play requires, before it opens the access setting.
+Future<void> askNotificationAccess(BuildContext context) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('Allow Spendlog to read notifications?'),
+      content: const Text(
+        'Spendlog reads the notifications of the apps in its Notification listening list. '
+        'At first, the list has Discover. You can change the list in the Profile menu. '
+        'Spendlog keeps the notifications with a dollar amount on this phone. '
+        'It saves the amount, vendor and time of each purchase to your account, '
+        'where the people you share your profile with can see them. It never reads text messages.',
+      ),
+      actions: [
+        TextButton(onPressed: openPrivacyPolicy, child: const Text('Privacy policy')),
+        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('No thanks')),
+        TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Agree')),
+      ],
+    ),
+  );
+  if (ok == true) await platform.invokeMethod('openSettings');
 }
 
 /// Opens the user's profile, then shows the app.

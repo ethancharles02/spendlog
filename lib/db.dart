@@ -37,6 +37,7 @@ typedef Purchase = ({
   String? note,
   bool resolved,
   bool seen,
+  bool refused, // a shared profile refused it, so it came to the own profile
 });
 typedef Category = ({int id, String name, int? budgetCents});
 
@@ -249,6 +250,8 @@ Future<void> _clearCopy() async {
 /// Changes not sent yet are lost: after sign-out, Firestore can no longer send them.
 Future<void> clearForSignOut() async {
   await _clearCopy();
+  // The alert text of this user must not show to the next user of the phone.
+  await db.rawUpdate('UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL');
   lastVendors = {};
   lastCategories = [];
   _pending = 0;
@@ -326,6 +329,7 @@ Future<bool> _write(List<void Function(WriteBatch)> ops) async {
 /// Opens the user's own profile. A new profile gets the data that this phone has from before sign-in.
 Future<void> startSession(User user) async {
   me = profileId = user.uid;
+  _deleting = false;
   _earlierPending = true;
   _showPending();
   _fs.waitForPendingWrites().whenComplete(() {
@@ -403,13 +407,15 @@ Future<void> _uploadLocal(Map<String, Object> profile) async {
 /// Turns raw notifications captured since the last run into purchases of the selected profile.
 /// Each raw row is read once, so deleting a purchase does not bring it back.
 Future<void> importNotifications() async {
+  if (_deleting) return; // a write now would stay in the profile that is being deleted
+  await _clearImported();
   final last = await metaValue('last_raw_id') ?? 0;
   final rows = await db.query('raw_notifications', where: 'id > ?', whereArgs: [last], orderBy: 'id');
   if (rows.isEmpty) return;
   final patterns = {
     for (final a in await listenApps()) a.package: [for (final p in a.patterns) p.pattern],
   };
-  List<void Function(WriteBatch)> ops(String profile) => [
+  List<void Function(WriteBatch)> ops(String profile, {bool refused = false}) => [
     for (final r in rows)
       if (parseAlert(r['title'] as String?, (r['big_text'] ?? r['text']) as String?, patterns[r['package']] ?? [])
           case final p?)
@@ -423,17 +429,35 @@ Future<void> importNotifications() async {
           'note': null,
           'resolved': false,
           'seen': false,
+          if (refused) 'refused': true,
         }),
   ];
   final target = profileId;
-  _write(ops(target)).then((sent) {
+  final next = rows.last['id'] as int;
+  final sending = _write(ops(target)).then((sent) async {
     // A profile that is no longer shared refuses the write. These purchases go to the own profile instead.
     if (sent || target == me) return;
-    _send(ops(me));
-    selectProfile(me);
+    _send(ops(me, refused: true));
+    await selectProfile(me);
   });
-  await setMeta('last_raw_id', rows.last['id'] as int);
+  // A refusal can come after this app stops, so the rows stay until the shared profile answers.
+  // Known limit: an offline edit to such a purchase before that answer can be overwritten by the next import.
+  target == me ? await _advance(next) : sending.then((_) => _advance(next));
 }
+
+/// Moves the import cursor forward, never back.
+Future<void> _advance(int next) async {
+  if ((await metaValue('last_raw_id') ?? 0) < next) await setMeta('last_raw_id', next);
+  await _clearImported();
+}
+
+/// Clears the text of the imported alerts. The newest alert of each app keeps its text for the pattern dialog.
+/// The rows stay, so no alert imports twice.
+Future<void> _clearImported() async => db.rawUpdate(
+  'UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL '
+  'WHERE id <= ? AND id NOT IN (SELECT MAX(id) FROM raw_notifications GROUP BY package)',
+  [await metaValue('last_raw_id') ?? 0],
+);
 
 /// Sends new card purchases to the cloud while the app is closed. Offline, Firestore keeps them and sends them later.
 Future<void> uploadPurchases() async {
@@ -465,6 +489,7 @@ Purchase _purchase(DocumentSnapshot<Map<String, dynamic>> d) {
     note: r['note'],
     resolved: r['resolved'] ?? false,
     seen: r['seen'] ?? true,
+    refused: r['refused'] ?? false,
   );
 }
 
@@ -529,6 +554,7 @@ Future<void> savePurchase({
       'categoryId': categoryId,
       'note': note,
       'resolved': resolved,
+      'refused': FieldValue.delete(), // the user has seen it
       if (id == null) ...{'source': 'manual', 'seen': true},
     }, SetOptions(merge: true)),
     // A vendor without letters ("76", "#12") has an empty key, which would be shared by all such vendors.
@@ -548,6 +574,85 @@ Future<void> deletePurchase(int id) => deletePurchases([id]);
 
 Future<void> deletePurchases(List<int> ids) async =>
     _send([for (final id in ids) (b) => b.delete(_col('purchases').doc('$id'))]);
+
+/// Moves purchases to the profile [to]. A category goes to the category of the same name there, else none.
+/// The display name of a vendor goes along when [to] does not have one.
+Future<void> movePurchases(List<Purchase> list, String to) async {
+  final names = {for (final c in await categories()) c.id: c.name.toLowerCase()};
+  final there = {
+    for (final d in (await _read(_col('categories', to).get)).docs)
+      (d['name'] as String).toLowerCase(): int.parse(d.id),
+  };
+  final mine = await vendors();
+  final theirs = {for (final d in (await _read(_col('vendors', to).get)).docs) d.id};
+  final ops = [
+    for (final p in list)
+      [
+        (b) => b.set(_col('purchases', to).doc('${p.id}'), {
+          'cents': p.cents,
+          'vendor': p.vendor,
+          'time': p.time.millisecondsSinceEpoch,
+          'categoryId': there[names[p.categoryId]],
+          'source': p.source,
+          'note': p.note,
+          'resolved': p.resolved,
+          'seen': p.seen,
+        }),
+        (b) => b.delete(_col('purchases').doc('${p.id}')),
+        if (mine[vendorKey(p.vendor)]?.displayName case final name? when !theirs.contains(vendorKey(p.vendor)))
+          (b) => b.set(_col('vendors', to).doc(vendorKey(p.vendor)), {
+            'displayName': name,
+            'categoryId': there[names[p.categoryId]],
+          }),
+      ],
+  ];
+  // The copy and the delete of a purchase go in one batch, so a refused copy cannot lose the purchase.
+  for (var i = 0; i < ops.length; i += 100) {
+    _send([for (final o in ops.skip(i).take(100)) ...o]);
+  }
+}
+
+/// Deletes the own profile with all its data, leaves the profiles of others, and deletes the invites.
+/// Waits for the server, so it fails offline instead of leaving data behind.
+Future<void> deleteAccountData() async {
+  const wait = Duration(seconds: 20);
+  Future<List<DocumentReference>> refs(Query<Map<String, dynamic>> q) async => [
+    for (final d in (await q.get(_server).timeout(wait)).docs) d.reference,
+  ];
+  _deleting = true;
+  try {
+    await _fs.waitForPendingWrites().timeout(wait);
+    // The profile goes first: then the rules refuse the writes of members, so nothing new comes in.
+    final b = _fs.batch();
+    for (final r in await refs(_fs.collection('profiles').where('members', arrayContains: me))) {
+      if (r.id != me) {
+        b.update(r, {
+          'members': FieldValue.arrayRemove([me]),
+          'emails.$me': FieldValue.delete(),
+        });
+      }
+    }
+    b.delete(_profile(me));
+    await b.commit().timeout(wait);
+    final gone = [
+      for (final c in ['purchases', 'categories', 'vendors', 'monthBudgets', 'incomes']) ...await refs(_col(c, me)),
+      ...await refs(_fs.collection('invites').where('from', isEqualTo: me)),
+      ...await refs(_fs.collection('invites').where('to', isEqualTo: myEmail)),
+    ];
+    for (var i = 0; i < gone.length; i += 500) {
+      final b = _fs.batch();
+      for (final r in gone.skip(i).take(500)) {
+        b.delete(r);
+      }
+      await b.commit().timeout(wait);
+    }
+  } catch (_) {
+    _deleting = false;
+    rethrow;
+  }
+}
+
+bool _deleting = false;
 
 Future<int> addCategory(String name) async {
   final id = _newId();

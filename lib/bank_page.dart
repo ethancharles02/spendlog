@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show AccountButton, platform, pushPage, shownTab;
+import 'main.dart' show AccountButton, InfoButton, platform, pushPage, shownTab;
 import 'purchases_page.dart' show openPurchaseForm;
 
 /// Imports a bank CSV, lets the user confirm the matches, and lists the charges that match no purchase in the log.
@@ -217,6 +217,11 @@ class _BankPageState extends State<BankPage> with DragSelect {
       appBar: AppBar(
         title: const Text('Bank check'),
         actions: [
+          const InfoButton(
+            'Each bank line that matches a purchase shows next to that purchase.\n\n'
+            'Not in your log: tap a charge that you made to add it. '
+            'Check any charge that you do not recognize with your bank.',
+          ),
           if (_header != null)
             IconButton(
               tooltip: 'Change columns',
@@ -289,13 +294,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
                       title: Text('Every charge is in your log.'),
                     ),
                   if (missing.isNotEmpty) ...[
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                      child: Text(
-                        'Not in your log. Tap a charge you made to add it. Check any charge you do not recognize with your bank.',
-                        style: text.bodySmall,
-                      ),
-                    ),
+                    ListTile(title: Text('Not in your log (${missing.length})', style: text.titleSmall)),
                     for (final b in missing) tile(b),
                   ],
                   if (credits.isNotEmpty)

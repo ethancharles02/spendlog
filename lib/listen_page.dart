@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'db.dart';
 import 'logic.dart';
-import 'main.dart' show platform;
+import 'main.dart' show InfoButton, platform;
 import 'profile_page.dart' show openPanel;
 
 /// The apps whose notifications become purchases, each with the patterns that read them.
@@ -26,6 +26,11 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
   }
 
   Future<void> _load() async {
+    // Text apps added before they were blocked: the listener ignores them, so they go.
+    final sms = await platform.invokeListMethod<String>('smsApps') ?? [];
+    for (final a in await listenApps()) {
+      if (sms.contains(a.package)) await deleteListenApp(a.package);
+    }
     final a = await listenApps();
     final off = await metaValue('listening_off') == 1;
     if (mounted) {
@@ -93,8 +98,10 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
                     onChanged: (_) => setDialog(() {}),
                     decoration: InputDecoration(
                       hintText: 'Spent {amount} at {vendor}',
-                      helperText: 'Write the notification text with {amount} and {vendor} in their place.',
-                      helperMaxLines: 3,
+                      suffixIcon: const InfoButton(
+                        'Write the notification text with {amount} and {vendor} in their place. '
+                        'The pattern can match any part of the notification.',
+                      ),
                       errorText: p.isNotEmpty && !valid ? 'The pattern needs {amount}.' : null,
                     ),
                   ),
@@ -140,7 +147,17 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('Notification listening')),
+      appBar: AppBar(
+        title: const Text('Notification listening'),
+        actions: const [
+          InfoButton(
+            'The app logs a purchase when a notification of these apps matches one of its patterns. '
+            'An app without patterns logs the first dollar amount of each notification.\n\n'
+            'Google Play terms do not permit apps to read text messages through notifications, '
+            'so text messaging apps are not in the list.',
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _addApp,
         icon: const Icon(Icons.add),
@@ -156,12 +173,6 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
               await setMeta('listening_off', on ? 0 : 1);
               _load();
             },
-          ),
-          const ListTile(
-            subtitle: Text(
-              'The app logs a purchase when a notification of these apps matches one of its patterns. '
-              'An app without patterns logs the first dollar amount of each notification.',
-            ),
           ),
           for (final a in _apps) ...[
             ListTile(

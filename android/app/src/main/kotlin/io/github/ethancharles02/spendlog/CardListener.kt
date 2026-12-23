@@ -10,8 +10,10 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import io.flutter.FlutterInjector
@@ -30,6 +32,7 @@ class CardListener : NotificationListenerService() {
         val debug = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         // Debug builds also accept `adb shell cmd notification post`, for testing without a purchase.
         if (sbn.packageName !in packages() && !(debug && sbn.packageName == "com.android.shell")) return
+        if (sbn.packageName in smsApps(this)) return
         // Android adds an empty summary when an app shows several notifications.
         if (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
         val extras = sbn.notification.extras
@@ -110,6 +113,12 @@ class CardListener : NotificationListenerService() {
     }
 
     companion object {
+
+        // Text messaging apps. Play does not permit reading text messages through their notifications.
+        fun smsApps(context: Context): Set<String> =
+            context.packageManager.queryIntentActivities(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:")), 0)
+                .map { it.activityInfo.packageName }
+                .toSet() + listOfNotNull(Telephony.Sms.getDefaultSmsPackage(context))
 
         private const val NOTICE_ID = 1
 

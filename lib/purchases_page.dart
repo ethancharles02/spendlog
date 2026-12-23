@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show AccountButton, platform, shownTab;
+import 'main.dart' show AccountButton, askNotificationAccess, platform, shownTab;
 import 'month_bar.dart';
 
 enum PurchaseSort {
@@ -135,6 +135,41 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
     _load();
   }
 
+  Future<void> _moveSelected() async {
+    final others = [
+      for (final p in await profiles())
+        if (p.id != profileId) p,
+    ];
+    if (!mounted) return;
+    if (others.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('There are no other profiles.')));
+      return;
+    }
+    final n = selected.length;
+    final to = await showDialog<String>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text('Move $n purchase${n == 1 ? '' : 's'} to'),
+        children: [
+          for (final p in others)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, p.id),
+              child: Text(
+                p.id == me ? 'Your profile' : (p.name.trim().isEmpty ? 'Shared profile' : "${p.name}'s profile"),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (to == null) return;
+    await movePurchases([
+      for (final p in _purchases)
+        if (selected.contains(p.id)) p,
+    ], to);
+    selected.clear();
+    _load();
+  }
+
   @override
   Widget build(BuildContext context) {
     final names = {for (final c in _categories) c.id: c.name};
@@ -174,6 +209,11 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
           tooltip: allSelected ? 'Select none' : 'Select all',
           icon: Icon(allSelected ? Icons.deselect : Icons.select_all),
           onPressed: () => setState(() => allSelected ? selected.clear() : selected.addAll(shown.map((p) => p.id))),
+        ),
+        IconButton(
+          tooltip: 'Move to profile',
+          icon: const Icon(Icons.drive_file_move_outline),
+          onPressed: _moveSelected,
         ),
         IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete_outline), onPressed: _deleteSelected),
       ],
@@ -215,10 +255,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                 tileColor: colors.errorContainer,
                 title: const Text('Notification access is off'),
                 subtitle: const Text('The app needs it to log card purchases.'),
-                trailing: FilledButton(
-                  onPressed: () => platform.invokeMethod('openSettings'),
-                  child: const Text('Grant'),
-                ),
+                trailing: FilledButton(onPressed: () => askNotificationAccess(context), child: const Text('Grant')),
               ),
             Expanded(
               child: RefreshIndicator(
@@ -279,6 +316,11 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                                             '${names[p.categoryId] ?? (suggested == null ? 'Uncategorized' : 'Suggested: $suggested')} · ${formatDate(p.time)}',
                                         style: p.categoryId == null ? TextStyle(color: colors.error) : null,
                                       ),
+                                      if (p.refused)
+                                        TextSpan(
+                                          text: '\nNot added to the shared profile',
+                                          style: TextStyle(color: colors.error),
+                                        ),
                                       if (p.note != null) TextSpan(text: '\n${p.note}'),
                                     ],
                                   ),

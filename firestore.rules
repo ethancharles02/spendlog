@@ -23,7 +23,14 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'emails'])
           && request.resource.data.members == resource.data.members.concat([request.auth.uid])
           && request.resource.data.emails.diff(resource.data.emails).affectedKeys() == [request.auth.uid].toSet()
-          && request.resource.data.emails[request.auth.uid] == email();
+          && request.resource.data.emails[request.auth.uid] == email()
+        // A member can leave: remove only themselves and their email.
+        || signedIn() && request.auth.uid in resource.data.members && request.auth.uid != pid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'emails'])
+          && request.resource.data.members == resource.data.members.removeAll([request.auth.uid])
+          && !(request.auth.uid in request.resource.data.emails)
+          && request.resource.data.emails.diff(resource.data.emails).affectedKeys().hasOnly([request.auth.uid]);
+      allow delete: if signedIn() && request.auth.uid == pid;
 
       match /{collection}/{doc} {
         allow read, write: if signedIn() && (request.auth.uid == pid

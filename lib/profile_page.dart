@@ -7,7 +7,7 @@ import 'db.dart';
 import 'incomes_page.dart';
 import 'listen_page.dart';
 import 'logic.dart';
-import 'main.dart' show Avatar, platform, pushPage;
+import 'main.dart' show Avatar, InfoButton, openPrivacyPolicy, platform, pushPage;
 import 'purchases_page.dart' show askText, PurchasesPage;
 
 /// The profile on screen, sharing, and settings. Each settings entry opens its own page.
@@ -125,7 +125,7 @@ class ProfilePage extends StatefulWidget {
 }
 
 class _ProfilePageState extends State<ProfilePage> {
-  String? _busy; // 'syncing' or 'reloading' while the sync status shows a spinner
+  String? _busy; // 'syncing', 'reloading' or 'deleting' while the sync status shows a spinner
   List<Profile> _profiles = [];
   List<Invite> _invites = [];
   List<Invite> _sent = [];
@@ -183,6 +183,59 @@ class _ProfilePageState extends State<ProfilePage> {
     lastCategories = [];
     await selectProfile(id);
     setState(() {});
+  }
+
+  Future<void> _deleteAccount() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete your Spendlog data?'),
+        content: const Text(
+          'This deletes your Spendlog profile with all its purchases, categories, budgets and incomes. '
+          'It removes you from the profiles that others share with you, and the people you share with lose access. '
+          'Your Google account stays. You cannot undo this. Choose your Google account again to confirm.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final user = FirebaseAuth.instance.currentUser!;
+    try {
+      // Firebase deletes an account only after a recent sign-in.
+      final account = await GoogleSignIn.instance.authenticate();
+      await user.reauthenticateWithCredential(GoogleAuthProvider.credential(idToken: account.authentication.idToken));
+      setState(() => _busy = 'deleting');
+      await deleteAccountData();
+      await clearForSignOut();
+      await user.delete();
+      await GoogleSignIn.instance.signOut();
+    } on GoogleSignInException catch (e) {
+      if (e.code != GoogleSignInExceptionCode.canceled) {
+        messenger.showSnackBar(SnackBar(content: Text('Could not delete the data: ${e.description ?? e.code.name}')));
+      }
+    } on FirebaseAuthException catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            e.code == 'user-mismatch'
+                ? 'Choose the Google account that you signed in with.'
+                : 'Could not delete the data: ${e.message ?? e.code}',
+          ),
+        ),
+      );
+    } catch (e) {
+      debugPrint('Delete data failed: $e');
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Could not delete the data. Connect to the internet and try again.')),
+      );
+    } finally {
+      // After a deletion, the menu closes and has no user to show.
+      if (mounted && FirebaseAuth.instance.currentUser != null) setState(() => _busy = null);
+    }
   }
 
   Future<void> _signOut() async {
@@ -460,6 +513,16 @@ class _ProfilePageState extends State<ProfilePage> {
               subtitle: Text(myEmail),
               onTap: _signOut,
             ),
+            ListTile(
+              leading: const Icon(Icons.privacy_tip_outlined),
+              title: const Text('Privacy policy'),
+              onTap: openPrivacyPolicy,
+            ),
+            ListTile(
+              leading: Icon(Icons.delete_forever_outlined, color: Theme.of(context).colorScheme.error),
+              title: Text('Delete Spendlog data', style: TextStyle(color: Theme.of(context).colorScheme.error)),
+              onTap: _busy == null ? _deleteAccount : null,
+            ),
           ],
         ),
       ),
@@ -527,7 +590,15 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
     final budget = _categories.fold(0, (a, c) => a + (c.budgetCents ?? 0));
     final heading = TextStyle(color: colors.primary);
     return Scaffold(
-      appBar: AppBar(title: const Text('Budgets and income')),
+      appBar: AppBar(
+        title: const Text('Budgets and income'),
+        actions: const [
+          InfoButton(
+            'A month uses these category budgets when it does not have its own budget. '
+            'A change to a category budget also removes the own budgets of this month and later months.',
+          ),
+        ],
+      ),
       body: ListView(
         children: [
           ListTile(
@@ -555,12 +626,7 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
           for (final i in _incomes) incomeTile(context, i, _load),
           if (_incomes.isEmpty) const ListTile(title: Text('None. Tap + to add one.')),
           const Divider(),
-          ListTile(
-            title: Text('Category budgets', style: heading),
-            subtitle: const Text(
-              'Used for each month that does not have its own budget. A change also removes the own budgets of this month and later months.',
-            ),
-          ),
+          ListTile(title: Text('Category budgets', style: heading)),
           for (final c in _categories)
             ListTile(
               title: Text(c.name),
@@ -737,31 +803,19 @@ class _SharePageState extends State<SharePage> {
   final _field = TextEditingController();
   final _emails = <String>[];
   String? _error;
-  List<({String name, String email})> _contacts = [];
 
   @override
   void initState() {
     super.initState();
     _field.addListener(() => setState(() {}));
-    _loadContacts();
   }
 
-  /// The phone's contacts that have an email. They stay on the phone.
-  Future<void> _loadContacts() async {
-    final rows = await platform.invokeListMethod<List<Object?>>('contacts') ?? [];
-    if (!mounted) return;
-    setState(() => _contacts = [for (final r in rows) (name: r[0] as String, email: (r[1] as String).toLowerCase())]);
-  }
-
-  /// Up to 5 contacts whose name or email contains the typed text.
-  List<({String name, String email})> get _suggestions {
-    final typed = _field.text.trim().toLowerCase();
-    if (typed.isEmpty) return [];
-    return _contacts
-        .where((c) => !_emails.contains(c.email) && !widget.skip.contains(c.email))
-        .where((c) => c.name.toLowerCase().contains(typed) || c.email.contains(typed))
-        .take(5)
-        .toList();
+  /// Adds an email from the system contact picker, which needs no contacts permission.
+  Future<void> _pickContact() async {
+    final email = await platform.invokeMethod<String>('pickEmail');
+    if (email == null || !mounted) return;
+    _field.text = email;
+    _add();
   }
 
   @override
@@ -799,7 +853,14 @@ class _SharePageState extends State<SharePage> {
       appBar: AppBar(
         leading: const CloseButton(),
         title: const Text('Share your profile'),
-        actions: [IconButton(icon: const Icon(Icons.send), tooltip: 'Send', onPressed: canSend ? _send : null)],
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.contacts_outlined),
+            tooltip: 'Choose from contacts',
+            onPressed: _pickContact,
+          ),
+          IconButton(icon: const Icon(Icons.send), tooltip: 'Send', onPressed: canSend ? _send : null),
+        ],
       ),
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -821,11 +882,12 @@ class _SharePageState extends State<SharePage> {
                   TextField(
                     controller: _field,
                     autofocus: true,
-                    keyboardType: TextInputType.emailAddress,
+                    autocorrect: false, // the normal keyboard, with the comma, but no changes to emails
+                    enableSuggestions: false,
                     decoration: const InputDecoration.collapsed(hintText: 'Add Google emails'),
                     onChanged: (text) {
                       if (_error != null) setState(() => _error = null);
-                      // A comma ends an email. Spaces stay, so a full name can filter the contacts.
+                      // A comma ends an email.
                       if (text.endsWith(',')) {
                         _field.text = text.substring(0, text.length - 1);
                         _add();
@@ -835,22 +897,6 @@ class _SharePageState extends State<SharePage> {
                   ),
                 ],
               ),
-            ),
-          ),
-          Expanded(
-            child: ListView(
-              children: [
-                for (final c in _suggestions)
-                  ListTile(
-                    leading: CircleAvatar(child: Text((c.name.isEmpty ? c.email : c.name)[0].toUpperCase())),
-                    title: Text(c.name.isEmpty ? c.email : c.name),
-                    subtitle: c.name.isEmpty ? null : Text(c.email),
-                    onTap: () {
-                      _field.text = c.email;
-                      _add();
-                    },
-                  ),
-              ],
             ),
           ),
         ],
