@@ -514,9 +514,42 @@ class _ProfilePageState extends State<ProfilePage> {
               onTap: _signOut,
             ),
             ListTile(
-              leading: const Icon(Icons.privacy_tip_outlined),
-              title: const Text('Privacy policy'),
-              onTap: openPrivacyPolicy,
+              leading: const Icon(Icons.info_outline),
+              title: const Text('About'),
+              onTap: () async {
+                final version = await platform.invokeMethod<String>('version');
+                if (!context.mounted) return;
+                final icon = Image.asset('assets/spendlog_icon.png', width: 48, height: 48);
+                showDialog<void>(
+                  context: context,
+                  builder: (context) => AlertDialog(
+                    icon: icon,
+                    title: Text('Spendlog\nVersion $version'),
+                    content: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        TextButton(onPressed: openPrivacyPolicy, child: const Text('Privacy policy')),
+                        TextButton(
+                          onPressed: () =>
+                              platform.invokeMethod('openUrl', 'https://github.com/ethancharles02/spendlog'),
+                          child: const Text('Source code'),
+                        ),
+                        TextButton(
+                          onPressed: () => showLicensePage(
+                            context: context,
+                            applicationName: 'Spendlog',
+                            applicationVersion: 'Version $version',
+                            applicationIcon: icon,
+                          ),
+                          child: const Text('View licenses'),
+                        ),
+                      ],
+                    ),
+                    actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close'))],
+                  ),
+                );
+              },
             ),
             ListTile(
               leading: Icon(Icons.delete_forever_outlined, color: Theme.of(context).colorScheme.error),

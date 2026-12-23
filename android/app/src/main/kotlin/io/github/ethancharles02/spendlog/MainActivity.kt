@@ -31,6 +31,7 @@ class MainActivity : FlutterActivity() {
         CardListener.openDb(this).close() // creates the table before Flutter reads it
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "platform").setMethodCallHandler { call, result ->
             when (call.method) {
+                "version" -> result.success(packageManager.getPackageInfo(packageName, 0).versionName)
                 "hasAccess" -> result.success(
                     Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
                         ?.contains(packageName) == true

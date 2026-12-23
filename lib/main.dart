@@ -153,7 +153,7 @@ class _SignInPageState extends State<SignInPage> {
   );
 }
 
-const privacyUrl = 'https://ethancharles02.github.io/finance_viewer/privacy.html';
+const privacyUrl = 'https://ethancharles02.github.io/spendlog/privacy.html';
 
 Future<void> openPrivacyPolicy() => platform.invokeMethod('openUrl', privacyUrl);
 
