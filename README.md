@@ -5,10 +5,11 @@ Spendlog is an Android app that keeps a household log of card purchases. It read
 ## What sets it apart
 
 - **Purchases from alerts:** Spendlog reads the notifications of the card and bank apps that you choose. A short pattern for each app, such as `Spent {amount} at {vendor}`, shows where the amount and the vendor are. Spendlog needs no bank login and no bank connection service.
-- **Shared by the household:** Each person signs in with Google. You can share your profile with other people, and each phone adds its card purchases to the selected profile.
+- **No account needed:** Without sign-in, all data stays on the phone. Sign in with Google later, and the data moves to your account. An account that already has data gets the purchases and vendor names.
+- **Shared by the household:** Each person who signs in with Google can share their profile with other people. Each phone adds its card purchases to the selected profile.
 - **Bank statement check:** Spendlog compares the CSV file of your bank with the log. It shows the charges that nobody logged, so you can find fraud fast.
 - **Budgets:** Each category has a monthly budget. Spendlog shows the spending against the budget and the income, for each month and for the year.
-- **Offline use:** All changes work offline and sync when the phone is online again. New card purchases go to the cloud in the background, also when the app is closed.
+- **Offline use:** All changes work offline. When signed in, they sync when the phone is online again. New card purchases go to the cloud in the background, also when the app is closed.
 - **Privacy:** The text of the alerts stays on the phone. Only the amount, the vendor, and the time of each purchase go to the cloud. Spendlog has no ads and no analytics. See the [privacy policy](docs/privacy.html).
 
 ## Build

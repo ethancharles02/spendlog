@@ -23,22 +23,31 @@ Future<void> main() async {
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   await GoogleSignIn.instance.initialize(); // reads the web client id from google-services.json
   await openDb();
+  await loadSkippedSignIn();
   runApp(
     MaterialApp(
       navigatorKey: _navigator,
+      scaffoldMessengerKey: messenger,
+      debugShowCheckedModeBanner: false,
       title: 'Spendlog',
       theme: ThemeData(colorSchemeSeed: Colors.teal),
       darkTheme: ThemeData(colorSchemeSeed: Colors.teal, brightness: Brightness.dark),
       home: StreamBuilder(
         stream: FirebaseAuth.instance.authStateChanges(),
-        builder: (context, snap) => switch (snap.data) {
-          _ when snap.connectionState == ConnectionState.waiting => const Scaffold(),
-          null => () {
-            // After sign-out or account deletion, the Profile menu and other pages must close.
+        builder: (context, snap) {
+          if (snap.connectionState == ConnectionState.waiting) return const Scaffold();
+          final user = snap.data;
+          if (user?.uid != _shownUser) {
+            // A new session closes the pages of the old one, such as the Profile menu.
+            _shownUser = user?.uid;
             WidgetsBinding.instance.addPostFrameCallback((_) => _navigator.currentState?.popUntil((r) => r.isFirst));
-            return const SignInPage();
-          }(),
-          final user => Session(key: ValueKey(user.uid), user: user),
+          }
+          return ListenableBuilder(
+            listenable: Listenable.merge([skippedSignIn, restartLocal]),
+            builder: (_, _) => user == null && !skippedSignIn.value
+                ? const SignInPage()
+                : Session(key: ValueKey(user?.uid ?? 'local ${restartLocal.value}'), user: user),
+          );
         },
       ),
     ),
@@ -46,6 +55,11 @@ Future<void> main() async {
 }
 
 final _navigator = GlobalKey<NavigatorState>();
+String? _shownUser;
+final messenger = GlobalKey<ScaffoldMessengerState>();
+
+/// Counts up to open the phone-only profile again, for example after its data is deleted.
+final restartLocal = ValueNotifier(0);
 
 /// An ⓘ button that shows the help of a page or a field, so the help stays out of the way.
 class InfoButton extends StatelessWidget {
@@ -80,6 +94,31 @@ Future<void> uploadInBackground() async {
   }
 }
 
+bool _signingIn = false; // a second tap while signing in would start a second sign-in that fails
+
+/// Signs in with Google. Android's account picker opens, then the picked account signs in to Firebase.
+Future<void> signInWithGoogle() async {
+  if (_signingIn) return;
+  _signingIn = true;
+  String? error;
+  try {
+    final account = await GoogleSignIn.instance.authenticate();
+    await FirebaseAuth.instance.signInWithCredential(
+      GoogleAuthProvider.credential(idToken: account.authentication.idToken),
+    );
+  } on GoogleSignInException catch (e) {
+    if (e.code != GoogleSignInExceptionCode.canceled) error = e.description ?? e.code.name;
+  } on FirebaseAuthException catch (e) {
+    error = e.message ?? e.code;
+  } finally {
+    _signingIn = false;
+  }
+  // Signed in anyway, for example by an earlier attempt: no error to show.
+  if (error == null || FirebaseAuth.instance.currentUser != null) return;
+  messenger.currentState?.showSnackBar(SnackBar(content: Text('Sign-in failed: $error')));
+}
+
+/// Shown when nobody is signed in, until the user signs in or chooses to go on without an account.
 class SignInPage extends StatefulWidget {
   const SignInPage({super.key});
 
@@ -88,27 +127,12 @@ class SignInPage extends StatefulWidget {
 }
 
 class _SignInPageState extends State<SignInPage> {
-  bool _busy = false; // a second tap while signing in would start a second sign-in that fails
+  bool _busy = false;
 
-  Future<void> _signIn(BuildContext context) async {
-    if (_busy) return;
+  Future<void> _signIn() async {
     setState(() => _busy = true);
-    String? error;
-    try {
-      // Android's account picker, then the picked account signs in to Firebase.
-      final account = await GoogleSignIn.instance.authenticate();
-      await FirebaseAuth.instance.signInWithCredential(
-        GoogleAuthProvider.credential(idToken: account.authentication.idToken),
-      );
-    } on GoogleSignInException catch (e) {
-      if (e.code != GoogleSignInExceptionCode.canceled) error = e.description ?? e.code.name;
-    } on FirebaseAuthException catch (e) {
-      error = e.message ?? e.code;
-    }
-    if (context.mounted) setState(() => _busy = false);
-    // Signed in anyway, for example by an earlier attempt: no error to show.
-    if (error == null || FirebaseAuth.instance.currentUser != null || !context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Sign-in failed: $error')));
+    await signInWithGoogle();
+    if (mounted) setState(() => _busy = false);
   }
 
   /// The button as Google's branding guidelines describe it: the "G" logo and the colors of the theme.
@@ -125,12 +149,15 @@ class _SignInPageState extends State<SignInPage> {
           ? const SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2))
           : Image.asset('assets/google_g.png', width: 20, height: 20),
       label: Text(_busy ? 'Signing in…' : 'Sign in with Google'),
-      onPressed: _busy ? null : () => _signIn(context),
+      onPressed: _busy ? null : _signIn,
     );
   }
 
   @override
   Widget build(BuildContext context) => Scaffold(
+    bottomNavigationBar: SafeArea(
+      child: TextButton(onPressed: openPrivacyPolicy, child: const Text('Privacy policy')),
+    ),
     body: Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -146,7 +173,10 @@ class _SignInPageState extends State<SignInPage> {
           const SizedBox(height: 24),
           _googleButton(context),
           const SizedBox(height: 8),
-          TextButton(onPressed: openPrivacyPolicy, child: const Text('Privacy policy')),
+          TextButton(
+            onPressed: _busy ? null : () => setSkippedSignIn(true),
+            child: const Text('Continue without an account'),
+          ),
         ],
       ),
     ),
@@ -167,7 +197,7 @@ Future<void> askNotificationAccess(BuildContext context) async {
         'Spendlog reads the notifications of the apps in its Notification listening list. '
         'At first, the list has Discover. You can change the list in the Profile menu. '
         'Spendlog keeps the notifications with a dollar amount on this phone. '
-        'It saves the amount, vendor and time of each purchase to your account, '
+        'It saves the amount, vendor and time of each purchase. If you sign in, they go to your account, '
         'where the people you share your profile with can see them. It never reads text messages.',
       ),
       actions: [
@@ -182,18 +212,31 @@ Future<void> askNotificationAccess(BuildContext context) async {
   await platform.invokeMethod('openSettings');
 }
 
-/// Opens the user's profile, then shows the app.
+/// Opens the user's profile, or the phone-only profile without [user], then shows the app.
 class Session extends StatefulWidget {
   const Session({super.key, required this.user});
 
-  final User user;
+  final User? user;
 
   @override
   State<Session> createState() => _SessionState();
 }
 
 class _SessionState extends State<Session> {
-  late Future<void> _start = startSession(widget.user);
+  late Future<void> _start = _open();
+
+  Future<void> _open() async {
+    final user = widget.user;
+    if (user == null) return startLocal();
+    final moved = await startSession(user);
+    if (moved > 0) {
+      messenger.currentState?.showSnackBar(
+        SnackBar(
+          content: Text(moved == 1 ? 'Added 1 purchase from this phone.' : 'Added $moved purchases from this phone.'),
+        ),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) => FutureBuilder(
@@ -205,10 +248,7 @@ class _SessionState extends State<Session> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Padding(padding: const EdgeInsets.all(16), child: Text('Could not open your profile: ${snap.error}')),
-              FilledButton(
-                onPressed: () => setState(() => _start = startSession(widget.user)),
-                child: const Text('Try again'),
-              ),
+              FilledButton(onPressed: () => setState(() => _start = _open()), child: const Text('Try again')),
             ],
           ),
         ),
@@ -274,7 +314,7 @@ class AccountButton extends StatelessWidget {
         shownTab.value = -1;
         shownTab.value = tab;
       },
-      icon: Avatar(photo: photo, name: name, radius: 16),
+      icon: user == null ? const Icon(Icons.account_circle, size: 32) : Avatar(photo: photo, name: name, radius: 16),
     );
   }
 }

@@ -7,7 +7,7 @@ import 'db.dart';
 import 'incomes_page.dart';
 import 'listen_page.dart';
 import 'logic.dart';
-import 'main.dart' show Avatar, InfoButton, openPrivacyPolicy, platform, pushPage;
+import 'main.dart' show Avatar, InfoButton, openPrivacyPolicy, platform, pushPage, restartLocal, signInWithGoogle;
 import 'purchases_page.dart' show askText, PurchasesPage;
 
 /// The profile on screen, sharing, and settings. Each settings entry opens its own page.
@@ -238,6 +238,27 @@ class _ProfilePageState extends State<ProfilePage> {
     }
   }
 
+  /// Deletes the phone-only profile, then opens an empty one.
+  Future<void> _deleteLocal() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete your Spendlog data?'),
+        content: const Text(
+          'This deletes the purchases, categories, budgets and incomes on this phone. You cannot undo this.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await deleteLocalData();
+    if (mounted) Navigator.of(context).popUntil((r) => r.isFirst);
+    restartLocal.value++;
+  }
+
   Future<void> _signOut() async {
     if (unsynced.value != 0) {
       final ok = await showDialog<bool>(
@@ -279,6 +300,7 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _load() async {
+    if (isLocal) return; // no profiles or invites without an account
     final (List<Profile>, List<Invite>, List<Invite>, Map<String, String>) r;
     try {
       r = (await profiles(), await invitesToMe(), await invitesSent(), await sharedWith());
@@ -406,32 +428,45 @@ class _ProfilePageState extends State<ProfilePage> {
         onRefresh: _load,
         child: ListView(
           children: [
-            ValueListenableBuilder(
-              valueListenable: unsynced,
-              builder: (_, n, _) => ListTile(
-                leading: Icon(
-                  _busy != null
-                      ? Icons.cloud_sync_outlined
-                      : n == 0
-                      ? Icons.cloud_done_outlined
-                      : Icons.cloud_upload_outlined,
+            if (isLocal)
+              ListTile(
+                leading: Image.asset('assets/google_g.png', width: 24, height: 24),
+                title: const Text('Sign in with Google'),
+                trailing: const InfoButton(
+                  'Signed out, your data stays on this phone. Sign in to save it to your account, use it on '
+                  'other phones, and share it. The purchases on this phone then go to your account.',
                 ),
-                title: Text(switch (n) {
-                  _ when _busy != null => 'Sync status: $_busy…',
-                  0 => 'Sync status: up to date',
-                  null => 'Sync status: changes from earlier not sent yet',
-                  1 => 'Sync status: 1 change not sent yet',
-                  _ => 'Sync status: $n changes not sent yet',
-                }),
-                subtitle: n == 0 || _busy != null ? null : const Text('They go to the cloud when the phone is online'),
-                trailing: _busy != null
-                    ? const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: SizedBox.square(dimension: 24, child: CircularProgressIndicator(strokeWidth: 2)),
-                      )
-                    : IconButton(tooltip: 'Sync now', icon: const Icon(Icons.sync), onPressed: _syncNow),
+                onTap: signInWithGoogle,
+              )
+            else
+              ValueListenableBuilder(
+                valueListenable: unsynced,
+                builder: (_, n, _) => ListTile(
+                  leading: Icon(
+                    _busy != null
+                        ? Icons.cloud_sync_outlined
+                        : n == 0
+                        ? Icons.cloud_done_outlined
+                        : Icons.cloud_upload_outlined,
+                  ),
+                  title: Text(switch (n) {
+                    _ when _busy != null => 'Sync status: $_busy…',
+                    0 => 'Sync status: up to date',
+                    null => 'Sync status: changes from earlier not sent yet',
+                    1 => 'Sync status: 1 change not sent yet',
+                    _ => 'Sync status: $n changes not sent yet',
+                  }),
+                  subtitle: n == 0 || _busy != null
+                      ? null
+                      : const Text('They go to the cloud when the phone is online'),
+                  trailing: _busy != null
+                      ? const Padding(
+                          padding: EdgeInsets.all(12),
+                          child: SizedBox.square(dimension: 24, child: CircularProgressIndicator(strokeWidth: 2)),
+                        )
+                      : IconButton(tooltip: 'Sync now', icon: const Icon(Icons.sync), onPressed: _syncNow),
+                ),
               ),
-            ),
             for (final i in _invites)
               ListTile(
                 leading: const Icon(Icons.mail_outline),
@@ -449,18 +484,20 @@ class _ProfilePageState extends State<ProfilePage> {
                   ],
                 ),
               ),
-            title('Selected profile'),
-            ListTile(
-              leading: switch (_profiles.where((p) => p.id == profileId).firstOrNull) {
-                final p? => _avatar(p),
-                null => const Icon(Icons.account_circle_outlined),
-              },
-              title: Text(_profileName(profileId)),
-              subtitle: _profiles.length > 1 ? const Text('Tap to switch profile') : null,
-              trailing: const Icon(Icons.unfold_more),
-              onTap: _pickProfile,
-            ),
-            title('Settings of this profile'),
+            if (!isLocal) ...[
+              title('Selected profile'),
+              ListTile(
+                leading: switch (_profiles.where((p) => p.id == profileId).firstOrNull) {
+                  final p? => _avatar(p),
+                  null => const Icon(Icons.account_circle_outlined),
+                },
+                title: Text(_profileName(profileId)),
+                subtitle: _profiles.length > 1 ? const Text('Tap to switch profile') : null,
+                trailing: const Icon(Icons.unfold_more),
+                onTap: _pickProfile,
+              ),
+            ],
+            title(isLocal ? 'Settings' : 'Settings of this profile'),
             entry(Icons.category_outlined, 'Manage categories', const CategoriesPage()),
             entry(Icons.savings_outlined, 'Budgets and income', const BudgetSettingsPage()),
             ListTile(
@@ -468,51 +505,55 @@ class _ProfilePageState extends State<ProfilePage> {
               title: const Text('Export to CSV'),
               onTap: _export,
             ),
-            title('Sharing your profile'),
-            ListTile(
-              leading: const Icon(Icons.person_add_alt),
-              title: const Text('Invite people'),
-              onTap: _sendInvites,
-            ),
-            for (final MapEntry(key: uid, value: email) in _people.entries)
+            if (!isLocal) ...[
+              title('Sharing your profile'),
               ListTile(
-                leading: const Icon(Icons.person_outline),
-                title: Text(email),
-                subtitle: const Text('Can view and edit'),
-                trailing: IconButton(
-                  icon: const Icon(Icons.close),
-                  tooltip: 'Stop sharing',
-                  onPressed: () => _remove(uid, email),
-                ),
+                leading: const Icon(Icons.person_add_alt),
+                title: const Text('Invite people'),
+                onTap: _sendInvites,
               ),
-            for (final i in _sent)
-              ListTile(
-                leading: const Icon(Icons.schedule),
-                title: Text(i.to),
-                subtitle: const Text('Invite sent'),
-                trailing: IconButton(
-                  icon: const Icon(Icons.close),
-                  tooltip: 'Take back the invite',
-                  onPressed: () async {
-                    await deleteInvite(i);
-                    _load();
-                  },
+              for (final MapEntry(key: uid, value: email) in _people.entries)
+                ListTile(
+                  leading: const Icon(Icons.person_outline),
+                  title: Text(email),
+                  subtitle: const Text('Can view and edit'),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.close),
+                    tooltip: 'Stop sharing',
+                    onPressed: () => _remove(uid, email),
+                  ),
                 ),
-              ),
+              for (final i in _sent)
+                ListTile(
+                  leading: const Icon(Icons.schedule),
+                  title: Text(i.to),
+                  subtitle: const Text('Invite sent'),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.close),
+                    tooltip: 'Take back the invite',
+                    onPressed: () async {
+                      await deleteInvite(i);
+                      _load();
+                    },
+                  ),
+                ),
+            ],
             title('This phone'),
             entry(Icons.notifications_active_outlined, 'Notification listening', const ListenAppsPage()),
             const Divider(),
-            ListTile(
-              leading: const Icon(Icons.cloud_sync_outlined),
-              title: const Text('Reload data from the cloud'),
-              onTap: _reload,
-            ),
-            ListTile(
-              leading: const Icon(Icons.logout),
-              title: const Text('Sign out'),
-              subtitle: Text(myEmail),
-              onTap: _signOut,
-            ),
+            if (!isLocal) ...[
+              ListTile(
+                leading: const Icon(Icons.cloud_sync_outlined),
+                title: const Text('Reload data from the cloud'),
+                onTap: _reload,
+              ),
+              ListTile(
+                leading: const Icon(Icons.logout),
+                title: const Text('Sign out'),
+                subtitle: Text(myEmail),
+                onTap: _signOut,
+              ),
+            ],
             ListTile(
               leading: const Icon(Icons.info_outline),
               title: const Text('About'),
@@ -554,7 +595,7 @@ class _ProfilePageState extends State<ProfilePage> {
             ListTile(
               leading: Icon(Icons.delete_forever_outlined, color: Theme.of(context).colorScheme.error),
               title: Text('Delete Spendlog data', style: TextStyle(color: Theme.of(context).colorScheme.error)),
-              onTap: _busy == null ? _deleteAccount : null,
+              onTap: _busy != null ? null : (isLocal ? _deleteLocal : _deleteAccount),
             ),
           ],
         ),

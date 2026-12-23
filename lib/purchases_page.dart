@@ -206,11 +206,12 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
           icon: Icon(allSelected ? Icons.deselect : Icons.select_all),
           onPressed: () => setState(() => allSelected ? selected.clear() : selected.addAll(shown.map((p) => p.id))),
         ),
-        IconButton(
-          tooltip: 'Move to profile',
-          icon: const Icon(Icons.drive_file_move_outline),
-          onPressed: _moveSelected,
-        ),
+        if (!isLocal)
+          IconButton(
+            tooltip: 'Move to profile',
+            icon: const Icon(Icons.drive_file_move_outline),
+            onPressed: _moveSelected,
+          ),
         IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete_outline), onPressed: _deleteSelected),
       ],
     );
@@ -250,18 +251,37 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
               child: RefreshIndicator(
                 onRefresh: _load,
                 child: shown.isEmpty
-                    ? ListView(
-                        children: [
-                          ListTile(
-                            title: Text(
-                              !_loaded
-                                  ? 'Loading purchases…'
-                                  : only != null
-                                  ? 'No purchases left.'
-                                  : 'No purchases in ${formatMonth(_month)}.',
+                    // Scrollable, so that a pull still refreshes. The message stays in the center.
+                    ? LayoutBuilder(
+                        builder: (context, box) => SingleChildScrollView(
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          child: SizedBox(
+                            width: box.maxWidth,
+                            height: box.maxHeight,
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                if (!_loaded)
+                                  const CircularProgressIndicator()
+                                else
+                                  Icon(
+                                    Icons.receipt_long_outlined,
+                                    size: 72,
+                                    color: Theme.of(context).colorScheme.outline,
+                                  ),
+                                const SizedBox(height: 16),
+                                Text(
+                                  !_loaded
+                                      ? 'Loading purchases…'
+                                      : only != null
+                                      ? 'No purchases left.'
+                                      : 'No purchases in ${formatMonth(_month)}.',
+                                  style: Theme.of(context).textTheme.titleMedium,
+                                ),
+                              ],
                             ),
                           ),
-                        ],
+                        ),
                       )
                     : selectionGestures(
                         ListView.separated(

@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
@@ -10,10 +13,17 @@ import 'logic.dart';
 import 'main.dart' show platform;
 
 // Profiles live in Firestore: profiles/{owner uid}/{purchases, categories, vendors, monthBudgets, incomes}.
-// SQLite keeps what belongs to this phone: raw_notifications (written by the Kotlin CardListener), meta and
-// csv_mappings. Its other tables hold the data from before sign-in, which goes up into a new profile.
+// Without sign-in, an in-memory Firestore holds the profile 'local' and saves it to local_data.json on this phone.
+// SQLite keeps what belongs to this phone: raw_notifications (written by the Kotlin CardListener), meta,
+// csv_mappings and the listen settings. Its purchases and categories tables are from before Firestore, unused.
 late final Database db;
-final _fs = FirebaseFirestore.instance;
+FirebaseFirestore _fs = FirebaseFirestore.instance;
+
+/// True while nobody is signed in: the data stays on this phone.
+bool get isLocal => _local;
+bool _local = false;
+
+const _profileCols = ['purchases', 'categories', 'vendors', 'monthBudgets', 'incomes'];
 
 /// The signed-in user's uid, and the profile on screen: the user's own, or one shared with them.
 late String me;
@@ -197,6 +207,16 @@ Future<String?> _pref(String key) async =>
 Future<void> _setPref(String key, String value) =>
     db.insert('prefs', {'key': key, 'value': value}, conflictAlgorithm: ConflictAlgorithm.replace);
 
+/// True after the user chose to use the app without an account. After sign-out, the app asks again.
+final skippedSignIn = ValueNotifier(false);
+
+Future<void> loadSkippedSignIn() async => skippedSignIn.value = await _pref('skip_sign_in') == '1';
+
+Future<void> setSkippedSignIn(bool skip) async {
+  skippedSignIn.value = skip;
+  await _setPref('skip_sign_in', skip ? '1' : '0');
+}
+
 /// Opens [id] and remembers it, so the next start of the app opens it again.
 Future<void> selectProfile(String id) async {
   profileId = id;
@@ -246,6 +266,84 @@ Future<void> _clearCopy() async {
   _offlineUntil = DateTime(0);
 }
 
+/// Set by tests, which have no databases folder.
+@visibleForTesting
+String? localDataPath;
+
+Future<File> _localFile() async => File(localDataPath ?? '${await getDatabasesPath()}/local_data.json');
+
+/// Lets tests use a fake Firestore as the cloud.
+@visibleForTesting
+void useCloud(FirebaseFirestore fs, String uid) {
+  _fs = fs;
+  _local = false;
+  me = profileId = uid;
+}
+
+/// The saved data of the phone-only profile: collection, then document id, then fields. Null if there is none.
+Future<Map<String, dynamic>?> _readLocal() async {
+  final file = await _localFile();
+  return file.existsSync() ? jsonDecode(await file.readAsString()) as Map<String, dynamic> : null;
+}
+
+var _saving = Future<void>.value();
+
+/// Saves the phone-only profile. Saves run one after the other, and a save replaces the file only when complete.
+Future<void> _saveLocal(FirebaseFirestore fs) => _saving = _saving.catchError((Object _) {}).then((_) async {
+  final data = {
+    for (final c in _profileCols)
+      c: {for (final d in (await fs.collection('profiles').doc('local').collection(c).get()).docs) d.id: d.data()},
+  };
+  final file = await _localFile();
+  final tmp = File('${file.path}.tmp');
+  await tmp.writeAsString(jsonEncode(data), flush: true);
+  await tmp.rename(file.path);
+});
+
+/// Opens the phone-only profile, for use without an account. The first start gets the default categories.
+Future<void> startLocal() async {
+  await _saving.catchError((Object _) {}); // reads the file after the last save
+  final fs = _fs = FakeFirebaseFirestore();
+  _local = true;
+  me = profileId = 'local';
+  _deleting = false;
+  _pending = 0;
+  _earlierPending = false;
+  _showPending();
+  lastVendors = {};
+  lastCategories = [];
+  final data = await _readLocal();
+  final docs = data == null
+      ? [
+          for (final name in _defaultCategories)
+            (_col('categories').doc('${_newId()}'), {'name': name, 'budgetCents': null}),
+        ]
+      : [
+          for (final MapEntry(key: c, value: docs) in data.entries)
+            for (final MapEntry(key: id, value: d) in (docs as Map<String, dynamic>).entries)
+              (_col(c).doc(id), d as Map<String, dynamic>),
+        ];
+  // A batch takes at most 500 writes.
+  for (var i = 0; i < docs.length; i += 500) {
+    final b = fs.batch();
+    for (final (ref, d) in docs.skip(i).take(500)) {
+      b.set(ref, d);
+    }
+    await b.commit();
+  }
+  if (data == null) await _saveLocal(fs);
+}
+
+/// Deletes the phone-only profile. The next start begins empty again.
+Future<void> deleteLocalData() async {
+  await _saving.catchError((Object _) {});
+  final file = await _localFile();
+  if (file.existsSync()) await file.delete();
+  await db.rawUpdate('UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL');
+  await setMeta('unseen', 0);
+  await platform.invokeMethod('updateNotice');
+}
+
 /// Removes the data of the user from the phone before sign-out, so that the next account does not see it.
 /// Changes not sent yet are lost: after sign-out, Firestore can no longer send them.
 Future<void> clearForSignOut() async {
@@ -256,6 +354,7 @@ Future<void> clearForSignOut() async {
   lastCategories = [];
   _pending = 0;
   _showPending();
+  await setSkippedSignIn(false);
   await setMeta('unseen', 0);
   await platform.invokeMethod('updateNotice');
 }
@@ -314,8 +413,10 @@ Future<bool> _write(List<void Function(WriteBatch)> ops) async {
   }
   _pending++;
   _showPending();
+  final (fs, local) = (_fs, _local);
   try {
     await Future.wait(commits);
+    if (local) await _saveLocal(fs);
     return true;
   } catch (e) {
     debugPrint('Firestore write failed: $e');
@@ -326,10 +427,15 @@ Future<bool> _write(List<void Function(WriteBatch)> ops) async {
   }
 }
 
-/// Opens the user's own profile. A new profile gets the data that this phone has from before sign-in.
-Future<void> startSession(User user) async {
+/// Opens the user's own profile, and moves the phone-only data into it. Returns the number of purchases moved.
+Future<int> startSession(User user) async {
+  await _saving.catchError((Object _) {}); // the last change of the phone-only profile is in the file
+  _fs = FirebaseFirestore.instance;
+  _local = false;
   me = profileId = user.uid;
   _deleting = false;
+  lastVendors = {};
+  lastCategories = [];
   _earlierPending = true;
   _showPending();
   _fs.waitForPendingWrites().whenComplete(() {
@@ -350,58 +456,92 @@ Future<void> startSession(User user) async {
       if (data.containsKey('photo')) 'photo': FieldValue.delete(),
     };
     if (changes.isNotEmpty) _send([(b) => b.update(_profile(me), changes)]);
-    // The profile selected last time. If it is no longer shared, its first read fails and the own profile opens.
-    profileId = await _pref('profile_$me') ?? me;
-    return;
   }
-  await _uploadLocal({
-    'name': myName,
-    'members': [me],
-    'emails': {me: myEmail},
-  });
+  final moved = await moveLocal(
+    profile.exists
+        ? null
+        : {
+            'name': myName,
+            'members': [me],
+            'emails': {me: myEmail},
+          },
+  );
+  // The profile selected last time. If it is no longer shared, its first read fails and the own profile opens.
+  if (profile.exists) profileId = await _pref('profile_$me') ?? me;
+  return moved;
 }
 
-/// Creates the profile with the data from before sign-in. One write, so a stop halfway cannot upload twice.
-Future<void> _uploadLocal(Map<String, Object> profile) async {
-  final ops = <void Function(WriteBatch)>[(b) => b.set(_profile(me), profile)];
-  void put(String col, Object id, Map<String, Object?> data) => ops.add((b) => b.set(_col(col, me).doc('$id'), data));
-  for (final r in await db.query('categories')) {
-    put('categories', r['id']!, {'name': r['name'], 'budgetCents': r['budget_cents']});
+/// Moves the phone-only data into the profile [me], then deletes it from the phone. Returns the number of purchases.
+/// [newProfile] creates the profile, which gets all the data. An existing profile gets the purchases and vendor names.
+@visibleForTesting
+Future<int> moveLocal(Map<String, Object>? newProfile) async {
+  final local = await _readLocal();
+  Map<String, dynamic> docs(String c) => (local?[c] as Map<String, dynamic>?) ?? {};
+  final moved = docs('purchases').length;
+  if (newProfile == null) {
+    if (moved > 0) await _mergeLocal(docs);
+  } else {
+    // The profile goes last: after a stop halfway, the next start finds no profile and moves all again.
+    final ops = <void Function(WriteBatch)>[
+      for (final c in _profileCols)
+        for (final MapEntry(key: id, value: d) in docs(c).entries)
+          (b) => b.set(_col(c, me).doc(id), d as Map<String, dynamic>),
+      if (local == null)
+        for (final name in _defaultCategories)
+          (b) => b.set(_col('categories', me).doc('${_newId()}'), {'name': name, 'budgetCents': null}),
+    ];
+    await _writeOrThrow(ops);
+    await _writeOrThrow([(b) => b.set(_profile(me), newProfile)]);
   }
-  for (final r in await db.query('purchases')) {
-    put('purchases', r['id']!, {
-      'cents': r['amount_cents'],
-      'vendor': r['vendor'],
-      'time': r['time'],
-      'categoryId': r['category_id'],
-      'source': r['source'],
-      'note': r['note'],
-      'resolved': r['resolved'] == 1,
-      'seen': r['seen'] == 1,
-    });
+  final file = await _localFile();
+  if (file.existsSync()) await file.delete();
+  return moved;
+}
+
+/// Adds the phone-only purchases and vendor names to an existing profile. A category goes to the category
+/// of the same name there; one that is missing is added. The profile keeps its own budgets and incomes.
+Future<void> _mergeLocal(Map<String, dynamic> Function(String) docs) async {
+  // From the server: the phone's copy can be empty, and then categories would be added twice.
+  Future<List<QueryDocumentSnapshot<Map<String, dynamic>>>> read(String c) async =>
+      (await _col(c).get(_server).timeout(const Duration(seconds: 15))).docs;
+  final there = {for (final d in await read('categories')) (d['name'] as String).toLowerCase(): int.parse(d.id)};
+  final theirVendors = {for (final d in await read('vendors')) d.id};
+  final ops = <void Function(WriteBatch)>[];
+  final ids = <String, int?>{}; // local category id to the profile's
+  for (final MapEntry(key: id, value: c) in docs('categories').entries) {
+    final name = (c as Map<String, dynamic>)['name'] as String;
+    ids[id] = there[name.toLowerCase()];
   }
-  for (final r in await db.query('vendors')) {
-    if (r['key'] == '') continue; // Not a valid document id.
-    put('vendors', r['key']!, {'displayName': r['display_name'], 'categoryId': r['category_id']});
-  }
-  for (final r in await db.query('month_budgets')) {
-    put('monthBudgets', '${r['category_id']}_${r['month']}', {
-      'categoryId': r['category_id'],
-      'month': r['month'],
-      'cents': r['cents'],
-    });
-  }
-  for (final r in await db.query('incomes')) {
-    put('incomes', r['id']!, {'month': r['month'], 'cents': r['cents'], 'note': r['note']});
-  }
-  if (!await _write(ops)) throw StateError('Could not upload the data of this phone.');
-  // The phone keeps only the default categories, for the next new profile.
-  await db.transaction((txn) async {
-    for (final t in ['purchases', 'vendors', 'month_budgets', 'incomes', 'categories']) {
-      await txn.delete(t);
+  int? category(Object? localId) {
+    if (localId == null) return null;
+    final key = '$localId';
+    final c = docs('categories')[key];
+    if (ids[key] == null && c is Map<String, dynamic>) {
+      ids[key] = int.parse(key);
+      ops.add((b) => b.set(_col('categories').doc(key), {'name': c['name'], 'budgetCents': null}));
     }
-    await _seedCategories(txn);
-  });
+    return ids[key];
+  }
+
+  for (final MapEntry(key: id, value: p) in docs('purchases').entries) {
+    final d = Map<String, dynamic>.from(p as Map);
+    d['categoryId'] = category(d['categoryId']);
+    ops.add((b) => b.set(_col('purchases').doc(id), d));
+  }
+  for (final MapEntry(key: key, value: v) in docs('vendors').entries) {
+    if (theirVendors.contains(key)) continue;
+    final d = Map<String, dynamic>.from(v as Map);
+    d['categoryId'] = category(d['categoryId']);
+    ops.add((b) => b.set(_col('vendors').doc(key), d));
+  }
+  await _writeOrThrow(ops);
+}
+
+/// Waits for the server, so that the phone-only data is deleted only after the cloud has it.
+Future<void> _writeOrThrow(List<void Function(WriteBatch)> ops) async {
+  if (!await _write(ops).timeout(const Duration(seconds: 30), onTimeout: () => false)) {
+    throw StateError('Could not move the data from this phone. Connect to the internet and try again.');
+  }
 }
 
 /// Turns raw notifications captured since the last run into purchases of the selected profile.
