@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_interface.dart'
+    show FieldValueFactoryPlatform;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -22,6 +24,9 @@ FirebaseFirestore _fs = FirebaseFirestore.instance;
 /// True while nobody is signed in: the data stays on this phone.
 bool get isLocal => _local;
 bool _local = false;
+
+/// The fake swaps the FieldValue code of the whole app, so the cloud must get the real one back.
+FieldValueFactoryPlatform? _realFieldValues;
 
 const _profileCols = ['purchases', 'categories', 'vendors', 'monthBudgets', 'incomes'];
 
@@ -303,6 +308,7 @@ Future<void> _saveLocal(FirebaseFirestore fs) => _saving = _saving.catchError((O
 /// Opens the phone-only profile, for use without an account. The first start gets the default categories.
 Future<void> startLocal() async {
   await _saving.catchError((Object _) {}); // reads the file after the last save
+  _realFieldValues ??= FieldValueFactoryPlatform.instance;
   final fs = _fs = FakeFirebaseFirestore();
   _local = true;
   me = profileId = 'local';
@@ -432,6 +438,7 @@ Future<int> startSession(User user) async {
   await _saving.catchError((Object _) {}); // the last change of the phone-only profile is in the file
   _fs = FirebaseFirestore.instance;
   _local = false;
+  if (_realFieldValues != null) FieldValueFactoryPlatform.instance = _realFieldValues!;
   me = profileId = user.uid;
   _deleting = false;
   lastVendors = {};
