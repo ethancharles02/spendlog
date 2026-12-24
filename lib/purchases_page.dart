@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show AccountButton, shownTab;
+import 'main.dart' show AccountButton, platform, shownTab;
 import 'month_bar.dart';
+import 'receipt.dart';
 
 enum PurchaseSort {
   date('Date'),
@@ -54,6 +56,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
     super.initState();
     _lifecycle = AppLifecycleListener(onResume: _loadIfShown);
     shownTab.addListener(_loadIfShown);
+    remoteChanges.addListener(_loadIfShown);
     _load();
   }
 
@@ -65,6 +68,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
   void dispose() {
     _lifecycle.dispose();
     shownTab.removeListener(_loadIfShown);
+    remoteChanges.removeListener(_loadIfShown);
     super.dispose();
   }
 
@@ -72,6 +76,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
 
   Future<void> _load() async {
     final load = ++_loads;
+    watchProfile();
     if (_profile != profileId) {
       setState(() {
         _profile = profileId;
@@ -465,6 +470,33 @@ class _PurchaseFormState extends State<PurchaseForm> {
 
   int? get _suggested => suggestCategory(_vendor.text, _displayName.text, _vendors.values);
 
+  /// Scans a receipt with the camera and fills in the fields that were found.
+  Future<void> _scan() async {
+    final List? raw;
+    try {
+      raw = await platform.invokeMethod<List>('scanReceipt');
+    } on PlatformException catch (e) {
+      if (mounted) _tell('Could not scan the receipt: ${e.message}');
+      return;
+    }
+    if (raw == null || !mounted) return;
+    final r = parseReceipt([
+      for (final l in raw.cast<Map>()) ReceiptLine(l['text'] as String, l['box'] as List, l['angle'] as num),
+    ], known: knownVendors(_vendors.values));
+    setState(() {
+      if (r.cents case final c?) _amount.text = (c / 100).toStringAsFixed(2);
+      if (r.date case final d?) _time = DateTime(d.year, d.month, d.day, _time.hour, _time.minute);
+    });
+    if (r.store case final s?) {
+      _nameEdited = false;
+      _vendor.text = s; // the vendor listener fills in the name
+    }
+    final missing = [if (r.cents == null) 'total', if (r.store == null) 'store', if (r.date == null) 'date'];
+    if (missing.isNotEmpty) _tell('Could not find the ${missing.join(', ')} on the receipt.');
+  }
+
+  void _tell(String text) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+
   Future<void> _newCategory() async {
     final name = await askText(context, 'New category', '');
     if (name == null || name.isEmpty) return;
@@ -517,6 +549,8 @@ class _PurchaseFormState extends State<PurchaseForm> {
         leading: const CloseButton(),
         title: Text(widget.purchase == null ? 'Add purchase' : 'Edit purchase'),
         actions: [
+          if (widget.draft == null)
+            IconButton(tooltip: 'Scan receipt', icon: const Icon(Icons.document_scanner_outlined), onPressed: _scan),
           if (widget.purchase != null)
             IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete_outline), onPressed: _delete),
         ],

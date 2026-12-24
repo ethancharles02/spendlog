@@ -188,7 +188,7 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
             title: const Text('Listen to notifications'),
             value: _listening,
             onChanged: (on) async {
-              await setMeta('listening_off', on ? 0 : 1);
+              await setListeningOff(!on);
               _load();
             },
           ),

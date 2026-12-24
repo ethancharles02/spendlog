@@ -141,12 +141,18 @@ Future<void> _v7(Database db) => db.execute(
 
 Future<void> _v8(Database db) => db.execute('CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
 
-// The apps that CardListener.kt listens to, and the patterns that read their alerts. These stay on the phone.
+// The apps that CardListener.kt listens to, and the patterns that read their alerts.
+// CardListener reads them here. A copy goes to users/{uid}, which no profile member can read.
 Future<void> _v9(Database db) async {
   await db.execute('CREATE TABLE listen_apps (package TEXT PRIMARY KEY, label TEXT NOT NULL)');
   await db.execute(
     'CREATE TABLE listen_patterns (id INTEGER PRIMARY KEY, package TEXT NOT NULL, pattern TEXT NOT NULL)',
   );
+  await _seedListening(db);
+}
+
+/// The listen settings of a new phone: Discover with its pattern.
+Future<void> _seedListening(DatabaseExecutor db) async {
   const discover = 'com.discoverfinancial.mobile';
   await db.insert('listen_apps', {'package': discover, 'label': 'Discover'});
   await db.insert('listen_patterns', {
@@ -177,22 +183,107 @@ Future<List<ListenApp>> listenApps() async {
   ];
 }
 
-Future<void> addListenApp(String package, String label) =>
-    db.insert('listen_apps', {'package': package, 'label': label}, conflictAlgorithm: ConflictAlgorithm.ignore);
+Future<void> addListenApp(String package, String label) async {
+  await db.insert('listen_apps', {'package': package, 'label': label}, conflictAlgorithm: ConflictAlgorithm.ignore);
+  await _saveListening();
+}
 
-Future<void> setListenAppEnabled(String package, bool on) =>
-    db.update('listen_apps', {'enabled': on ? 1 : 0}, where: 'package = ?', whereArgs: [package]);
+Future<void> setListenAppEnabled(String package, bool on) async {
+  await db.update('listen_apps', {'enabled': on ? 1 : 0}, where: 'package = ?', whereArgs: [package]);
+  await _saveListening();
+}
 
-Future<void> deleteListenApp(String package) => db.transaction((t) async {
-  await t.delete('listen_patterns', where: 'package = ?', whereArgs: [package]);
-  await t.delete('listen_apps', where: 'package = ?', whereArgs: [package]);
-});
+Future<void> deleteListenApp(String package) async {
+  await db.transaction((t) async {
+    await t.delete('listen_patterns', where: 'package = ?', whereArgs: [package]);
+    await t.delete('listen_apps', where: 'package = ?', whereArgs: [package]);
+  });
+  await _saveListening();
+}
 
-Future<void> savePattern(String package, int? id, String pattern) => id == null
-    ? db.insert('listen_patterns', {'package': package, 'pattern': pattern})
-    : db.update('listen_patterns', {'pattern': pattern}, where: 'id = ?', whereArgs: [id]);
+Future<void> savePattern(String package, int? id, String pattern) async {
+  await (id == null
+      ? db.insert('listen_patterns', {'package': package, 'pattern': pattern})
+      : db.update('listen_patterns', {'pattern': pattern}, where: 'id = ?', whereArgs: [id]));
+  await _saveListening();
+}
 
-Future<void> deletePattern(int id) => db.delete('listen_patterns', where: 'id = ?', whereArgs: [id]);
+Future<void> deletePattern(int id) async {
+  await db.delete('listen_patterns', where: 'id = ?', whereArgs: [id]);
+  await _saveListening();
+}
+
+Future<void> setListeningOff(bool off) async {
+  await setMeta('listening_off', off ? 1 : 0);
+  await _saveListening();
+}
+
+DocumentReference<Map<String, dynamic>> get _user => _fs.collection('users').doc(me);
+
+/// Sends the listen settings to the user's own document, when signed in.
+/// Before the first sync on this phone, they stay here: that sync merges them with the account's.
+Future<void> _saveListening() async {
+  if (_local || await metaValue('listening_synced') != 1) return;
+  final off = await metaValue('listening_off') == 1;
+  final apps = await listenApps();
+  _send([
+    (b) => b.set(_user, {
+      'listening': {
+        'off': off,
+        'apps': [
+          for (final a in apps)
+            {
+              'package': a.package,
+              'label': a.label,
+              'enabled': a.enabled,
+              'patterns': [for (final p in a.patterns) p.pattern],
+            },
+        ],
+      },
+    }),
+  ]);
+}
+
+/// At sign-in, the account's listen settings replace the phone's. The first time on this phone, the two merge,
+/// so that a phone with only the default app does not replace the apps of another phone.
+Future<void> _loadListening() async {
+  final DocumentSnapshot<Map<String, dynamic>> d;
+  try {
+    d = await _user.get(_server).timeout(const Duration(seconds: 10));
+  } catch (_) {
+    return; // offline: the next start tries again
+  }
+  final l = d.data()?['listening'] as Map?;
+  final first = await metaValue('listening_synced') != 1;
+  if (l != null) {
+    await db.transaction((t) async {
+      if (!first) {
+        await t.delete('listen_patterns');
+        await t.delete('listen_apps');
+      }
+      for (final a in (l['apps'] as List).cast<Map>()) {
+        await t.insert('listen_apps', {
+          'package': a['package'],
+          'label': a['label'],
+          'enabled': a['enabled'] == false ? 0 : 1,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+        for (final p in a['patterns'] as List) {
+          final same = await t.query(
+            'listen_patterns',
+            where: 'package = ? AND pattern = ?',
+            whereArgs: [a['package'], p],
+          );
+          if (same.isEmpty) {
+            await t.insert('listen_patterns', {'package': a['package'], 'pattern': p});
+          }
+        }
+      }
+    });
+    if (!first) await setMeta('listening_off', l['off'] == true ? 1 : 0);
+  }
+  await setMeta('listening_synced', 1);
+  if (first || l == null) await _saveListening();
+}
 
 /// The newest saved notification of [package], to write a pattern against.
 Future<({String? title, String? text})?> lastAlert(String package) async {
@@ -211,6 +302,10 @@ Future<String?> _pref(String key) async =>
 
 Future<void> _setPref(String key, String value) =>
     db.insert('prefs', {'key': key, 'value': value}, conflictAlgorithm: ConflictAlgorithm.replace);
+
+/// The CSV export setup of this phone, as JSON. It is not sent to the cloud.
+Future<String?> exportSetup() => _pref('export_setup');
+Future<void> setExportSetup(String json) => _setPref('export_setup', json);
 
 /// True after the user chose to use the app without an account. After sign-out, the app asks again.
 final skippedSignIn = ValueNotifier(false);
@@ -266,6 +361,7 @@ Future<String?> reloadFromCloud() async {
 
 /// Deletes the phone's copy of all profiles. Changes not sent yet are lost.
 Future<void> _clearCopy() async {
+  stopWatching(); // terminate() ends the listeners
   await _fs.terminate();
   await _fs.clearPersistence();
   _offlineUntil = DateTime(0);
@@ -308,6 +404,7 @@ Future<void> _saveLocal(FirebaseFirestore fs) => _saving = _saving.catchError((O
 /// Opens the phone-only profile, for use without an account. The first start gets the default categories.
 Future<void> startLocal() async {
   await _saving.catchError((Object _) {}); // reads the file after the last save
+  stopWatching();
   _realFieldValues ??= FieldValueFactoryPlatform.instance;
   final fs = _fs = FakeFirebaseFirestore();
   _local = true;
@@ -340,22 +437,18 @@ Future<void> startLocal() async {
   if (data == null) await _saveLocal(fs);
 }
 
-/// Deletes the phone-only profile. The next start begins empty again.
-Future<void> deleteLocalData() async {
-  await _saving.catchError((Object _) {});
-  final file = await _localFile();
-  if (file.existsSync()) await file.delete();
-  await db.rawUpdate('UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL');
-  await setMeta('unseen', 0);
-  await platform.invokeMethod('updateNotice');
-}
-
 /// Removes the data of the user from the phone before sign-out, so that the next account does not see it.
 /// Changes not sent yet are lost: after sign-out, Firestore can no longer send them.
 Future<void> clearForSignOut() async {
   await _clearCopy();
-  // The alert text of this user must not show to the next user of the phone.
+  // The alert text and the listen settings of this user must not go to the next user of the phone.
   await db.rawUpdate('UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL');
+  await db.transaction((t) async {
+    await t.delete('listen_patterns');
+    await t.delete('listen_apps');
+    await t.delete('meta', where: "key IN ('listening_off', 'listening_synced')");
+    await _seedListening(t);
+  });
   lastVendors = {};
   lastCategories = [];
   _pending = 0;
@@ -436,6 +529,7 @@ Future<bool> _write(List<void Function(WriteBatch)> ops) async {
 /// Opens the user's own profile, and moves the phone-only data into it. Returns the number of purchases moved.
 Future<int> startSession(User user) async {
   await _saving.catchError((Object _) {}); // the last change of the phone-only profile is in the file
+  stopWatching();
   _fs = FirebaseFirestore.instance;
   _local = false;
   if (_realFieldValues != null) FieldValueFactoryPlatform.instance = _realFieldValues!;
@@ -475,6 +569,7 @@ Future<int> startSession(User user) async {
   );
   // The profile selected last time. If it is no longer shared, its first read fails and the own profile opens.
   if (profile.exists) profileId = await _pref('profile_$me') ?? me;
+  _loadListening().ignore(); // not awaited, so an offline start stays fast
   return moved;
 }
 
@@ -667,6 +762,44 @@ Future<int> serverPurchaseCount(int categoryId) async =>
             .timeout(const Duration(seconds: 5)))
         .size;
 
+/// Goes up when another phone changes the open profile while the app is on screen.
+final remoteChanges = ValueNotifier(0);
+final _watches = <StreamSubscription<QuerySnapshot<Map<String, dynamic>>>>[];
+String? _watching;
+Timer? _bump;
+
+/// Listens to the open profile: the server then sends only what another phone changes, in about a second.
+/// That costs far fewer reads than asking again every few seconds. Older months are not watched.
+void watchProfile() {
+  if (_local || _watching == profileId) return;
+  stopWatching();
+  _watching = profileId;
+  final now = DateTime.now();
+  final since = DateTime(now.year, now.month - 1).millisecondsSinceEpoch;
+  for (final q in <Query<Map<String, dynamic>>>[
+    _col('purchases').where('time', isGreaterThanOrEqualTo: since),
+    for (final c in ['categories', 'vendors', 'monthBudgets', 'incomes']) _col(c),
+  ]) {
+    _watches.add(
+      q.snapshots().listen((s) {
+        // Changes of this phone have pending writes, and the phone's copy is not news.
+        if (s.docChanges.isEmpty || s.metadata.hasPendingWrites || s.metadata.isFromCache) return;
+        _bump?.cancel();
+        _bump = Timer(const Duration(milliseconds: 300), () => remoteChanges.value++);
+      }, onError: (Object _) {}),
+    ); // a profile no longer shared: the pages show that error
+  }
+}
+
+void stopWatching() {
+  _bump?.cancel();
+  for (final w in _watches) {
+    w.cancel();
+  }
+  _watches.clear();
+  _watching = null;
+}
+
 /// The results of the last vendors() and categories(), for pages that show them before they load again.
 var lastVendors = <String, Vendor>{};
 var lastCategories = <Category>[];
@@ -780,6 +913,7 @@ Future<void> deleteAccountData() async {
       }
     }
     b.delete(_profile(me));
+    b.delete(_user);
     await b.commit().timeout(wait);
     final gone = [
       for (final c in ['purchases', 'categories', 'vendors', 'monthBudgets', 'incomes']) ...await refs(_col(c, me)),
@@ -797,6 +931,70 @@ Future<void> deleteAccountData() async {
     _deleting = false;
     rethrow;
   }
+}
+
+/// The parts of the own profile that [deleteData] can delete.
+enum DataPart { purchases, names, vendorCategories, categories, budgets, incomes, listening }
+
+/// Deletes [parts] of the own profile. Deleting categories also deletes their budgets and the vendors' categories.
+/// Reads from the server first, so it fails offline before anything is deleted.
+Future<void> deleteData(Set<DataPart> parts) async {
+  const wait = Duration(seconds: 20);
+  Future<List<QueryDocumentSnapshot<Map<String, dynamic>>>> all(String c) async =>
+      (await _col(c, me).get(_local ? null : _server).timeout(wait)).docs;
+  if (!_local) await _fs.waitForPendingWrites().timeout(wait); // so that no queued write comes back
+  final has = parts.contains;
+  final cats = has(DataPart.categories);
+  final ops = <void Function(WriteBatch)>[];
+  void drop(DocumentReference r) => ops.add((b) => b.delete(r));
+  void dropAll(List<QueryDocumentSnapshot> docs) {
+    for (final d in docs) {
+      drop(d.reference);
+    }
+  }
+
+  void change(DocumentReference r, Map<String, Object?> m) => ops.add((b) => b.set(r, m));
+
+  if (has(DataPart.purchases)) {
+    dropAll(await all('purchases'));
+  } else if (cats) {
+    for (final d in await all('purchases')) {
+      if (d.data()['categoryId'] != null) ops.add((b) => b.update(d.reference, {'categoryId': null}));
+    }
+  }
+  final names = has(DataPart.names), vendorCats = cats || has(DataPart.vendorCategories);
+  if (names || vendorCats) {
+    for (final d in await all('vendors')) {
+      final v = d.data();
+      final keep = {'displayName': names ? null : v['displayName'], 'categoryId': vendorCats ? null : v['categoryId']};
+      keep.values.every((x) => x == null) ? drop(d.reference) : change(d.reference, keep);
+    }
+  }
+  if (cats) {
+    dropAll(await all('categories'));
+  } else if (has(DataPart.budgets)) {
+    for (final d in await all('categories')) {
+      if (d.data()['budgetCents'] != null) ops.add((b) => b.update(d.reference, {'budgetCents': null}));
+    }
+  }
+  if (cats || has(DataPart.budgets)) dropAll(await all('monthBudgets'));
+  if (has(DataPart.incomes)) dropAll(await all('incomes'));
+  if (!await _write(ops).timeout(wait, onTimeout: () => false)) throw StateError('The server did not answer.');
+
+  if (has(DataPart.listening)) {
+    if (!_local) await _user.delete().timeout(wait);
+    await db.delete('listen_patterns');
+    await db.delete('listen_apps');
+    await db.delete('meta', where: 'key = ?', whereArgs: ['listening_off']);
+    await db.rawUpdate('UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL');
+  }
+  if (has(DataPart.purchases)) {
+    await setMeta('unseen', 0);
+    await platform.invokeMethod('updateNotice');
+  }
+  lastVendors = {};
+  lastCategories = [];
+  remoteChanges.value++; // the open pages load again
 }
 
 bool _deleting = false;

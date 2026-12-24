@@ -43,10 +43,10 @@ Future<void> main() async {
             WidgetsBinding.instance.addPostFrameCallback((_) => _navigator.currentState?.popUntil((r) => r.isFirst));
           }
           return ListenableBuilder(
-            listenable: Listenable.merge([skippedSignIn, restartLocal]),
+            listenable: skippedSignIn,
             builder: (_, _) => user == null && !skippedSignIn.value
                 ? const SignInPage()
-                : Session(key: ValueKey(user?.uid ?? 'local ${restartLocal.value}'), user: user),
+                : Session(key: ValueKey(user?.uid ?? 'local'), user: user),
           );
         },
       ),
@@ -57,9 +57,6 @@ Future<void> main() async {
 final _navigator = GlobalKey<NavigatorState>();
 String? _shownUser;
 final messenger = GlobalKey<ScaffoldMessengerState>();
-
-/// Counts up to open the phone-only profile again, for example after its data is deleted.
-final restartLocal = ValueNotifier(0);
 
 /// An ⓘ button that shows the help of a page or a field, so the help stays out of the way.
 class InfoButton extends StatelessWidget {
@@ -198,7 +195,8 @@ Future<void> askNotificationAccess(BuildContext context) async {
         'At first, the list has Discover. You can change the list in the Profile menu. '
         'Spendlog keeps the notifications with a dollar amount on this phone. '
         'It saves the amount, vendor and time of each purchase. If you sign in, they go to your account, '
-        'where the people you share your profile with can see them. It never reads text messages.',
+        'where the people you share your profile with can see them. The apps in the list and their patterns '
+        'also go to your account, for your other phones. It never reads text messages.',
       ),
       actions: [
         TextButton(onPressed: openPrivacyPolicy, child: const Text('Privacy policy')),
@@ -224,6 +222,15 @@ class Session extends StatefulWidget {
 
 class _SessionState extends State<Session> {
   late Future<void> _start = _open();
+  // In the background nothing shows the changes of other phones, so the listeners stop. The pages start them again.
+  final _lifecycle = AppLifecycleListener(onHide: stopWatching);
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    stopWatching();
+    super.dispose();
+  }
 
   Future<void> _open() async {
     final user = widget.user;

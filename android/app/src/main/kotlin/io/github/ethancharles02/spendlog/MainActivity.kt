@@ -11,20 +11,29 @@ import android.graphics.Canvas
 import android.os.Build
 import android.provider.ContactsContract.CommonDataKinds.Email
 import android.provider.Settings
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 private const val PICK_FILE = 1
 private const val PICK_EMAIL = 2
 private const val SAVE_FILE = 3
 private const val ASK_NOTIFY = 4
+private const val SCAN = 5
 
 class MainActivity : FlutterActivity() {
     private var pendingPick: MethodChannel.Result? = null
     private var pendingEmail: MethodChannel.Result? = null
     private var pendingNotify: MethodChannel.Result? = null
     private var pendingSave: Pair<MethodChannel.Result, String>? = null
+    private var pendingScan: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -127,6 +136,23 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                 }
+                // Opens the Google document scanner, which finds and crops the receipt, then reads its text.
+                // Returns the lines with their boxes and angles, or null when the user cancels.
+                "scanReceipt" -> {
+                    pendingScan?.success(null)
+                    pendingScan = result
+                    val options = GmsDocumentScannerOptions.Builder()
+                        .setGalleryImportAllowed(true)
+                        .setPageLimit(1)
+                        .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
+                        .build()
+                    GmsDocumentScanning.getClient(options).getStartScanIntent(this)
+                        .addOnSuccessListener { startIntentSenderForResult(it, SCAN, null, 0, 0, 0) }
+                        .addOnFailureListener {
+                            pendingScan = null
+                            result.error("scan_failed", it.message, null)
+                        }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -151,6 +177,34 @@ class MainActivity : FlutterActivity() {
                     contentResolver.query(uri, arrayOf(Email.ADDRESS), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
                 }.getOrNull()
             })
+        }
+        if (requestCode == SCAN) {
+            val result = pendingScan ?: return
+            pendingScan = null
+            val uri = GmsDocumentScanningResult.fromActivityResultIntent(data)?.pages?.firstOrNull()?.imageUri
+                ?: return result.success(null)
+            // The scanner's photo must not stay on the phone after its text is read.
+            fun deletePhoto() = if (uri.scheme == "file") uri.path?.let { File(it).delete() } else null
+            val image = try {
+                InputImage.fromFilePath(this, uri)
+            } catch (e: Exception) {
+                deletePhoto()
+                return result.error("read_failed", e.message, null)
+            }
+            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).process(image)
+                .addOnCompleteListener { deletePhoto() }
+                .addOnSuccessListener { text ->
+                    result.success(text.textBlocks.flatMap { it.lines }.map { l ->
+                        val b = l.boundingBox
+                        mapOf(
+                            "text" to l.text,
+                            "box" to listOf(b?.left ?: 0, b?.top ?: 0, b?.right ?: 0, b?.bottom ?: 0),
+                            "angle" to l.angle.toDouble(),
+                        )
+                    })
+                }
+                .addOnFailureListener { result.error("read_failed", it.message, null) }
+            return
         }
         if (requestCode == SAVE_FILE) {
             val (result, text) = pendingSave ?: return

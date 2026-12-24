@@ -33,6 +33,7 @@ class _BudgetPageState extends State<BudgetPage> {
     super.initState();
     _lifecycle = AppLifecycleListener(onResume: _loadIfShown);
     shownTab.addListener(_loadIfShown);
+    remoteChanges.addListener(_loadIfShown);
     _load();
   }
 
@@ -44,6 +45,7 @@ class _BudgetPageState extends State<BudgetPage> {
   void dispose() {
     _lifecycle.dispose();
     shownTab.removeListener(_loadIfShown);
+    remoteChanges.removeListener(_loadIfShown);
     super.dispose();
   }
 
@@ -51,6 +53,7 @@ class _BudgetPageState extends State<BudgetPage> {
 
   Future<void> _load() async {
     final load = ++_loads;
+    watchProfile();
     if (_profile != profileId) {
       setState(() {
         _profile = profileId;

@@ -160,10 +160,60 @@ void main() {
     await addCategory('Pets');
     await settle();
     final cloud = FakeFirebaseFirestore();
-    await cloud.collection('profiles').doc('u1').collection('categories').doc('7').set({'name': 'Food', 'budgetCents': null});
+    await cloud.collection('profiles').doc('u1').collection('categories').doc('7').set({
+      'name': 'Food',
+      'budgetCents': null,
+    });
     useCloud(cloud, 'u1');
     expect(await moveLocal(null), 0);
     expect((await categories()).map((c) => c.name), ['Food']);
     expect(File(localDataPath!).existsSync(), isFalse);
+  });
+
+  test('a change from another phone makes the open pages reload', () async {
+    final cloud = FakeFirebaseFirestore();
+    useCloud(cloud, 'u1');
+    watchProfile();
+    await settle();
+    final before = remoteChanges.value;
+    await cloud.collection('profiles').doc('u1').collection('purchases').doc('1').set({
+      'cents': 500,
+      'vendor': 'Other phone',
+      'time': DateTime.now().millisecondsSinceEpoch,
+    });
+    await Future.delayed(const Duration(milliseconds: 500)); // the 300 ms grouping of changes
+    expect(remoteChanges.value, before + 1);
+    stopWatching();
+  });
+
+  test('deleting some parts keeps the others', () async {
+    await startLocal();
+    final groceries = await categoryId('Groceries');
+    await savePurchase(
+      cents: 8412,
+      vendor: 'KROGER #512',
+      time: DateTime(2026, 12, 5),
+      categoryId: groceries,
+      displayName: 'Kroger',
+      note: null,
+      resolved: false,
+    );
+    await setMonthBudget(groceries, 202612, 30000);
+    await settle();
+
+    await deleteData({DataPart.names});
+    var v = (await vendors()).values.single;
+    expect((v.displayName, v.categoryId), (null, groceries));
+
+    await deleteData({DataPart.categories});
+    final p = (await purchases(DateTime(2026, 12), DateTime(2027)));
+    expect((p.single.cents, p.single.categoryId), (8412, null));
+    expect(await categories(), isEmpty);
+    expect(await vendors(), isEmpty); // its category went with the categories, and the name before
+    expect(await monthBudgets(), isEmpty);
+
+    await startLocal(); // the file has the deletions too
+    expect((await purchases(DateTime(2026, 12), DateTime(2027))).length, 1);
+    expect(await categories(), isEmpty);
   });
 }

@@ -38,6 +38,11 @@ service cloud.firestore {
       }
     }
 
+    // users/{uid}: settings of the user only, such as the notification listening rules. Never shared.
+    match /users/{uid} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
     // invites/{sender uid}_{receiver email}
     match /invites/{id} {
       allow create: if signedIn()

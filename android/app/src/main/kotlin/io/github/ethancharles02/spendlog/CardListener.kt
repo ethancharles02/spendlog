@@ -25,7 +25,7 @@ class CardListener : NotificationListenerService() {
     private var engine: FlutterEngine? = null // runs uploadInBackground() in main.dart
     private var again = false // an alert came while the engine ran
 
-    // Also saves the alerts that were posted while the listener was off. The UNIQUE key skips duplicates.
+    // Also saves the alerts that were posted while the listener was off. Alerts saved before are skipped.
     override fun onListenerConnected() = activeNotifications.orEmpty().forEach(::onNotificationPosted)
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
@@ -42,6 +42,10 @@ class CardListener : NotificationListenerService() {
         // Like the parser, only an alert with a dollar amount can be a purchase. Other notifications are not kept.
         if (listOf(title, text, bigText).none { it?.contains('$') == true }) return
         val id = openDb(this).use {
+            // The import clears the text, so the UNIQUE key cannot find an imported alert. A second import
+            // would write the purchase again and lose its category.
+            val where = "notif_key = ? AND posted_at = ?"
+            if (DatabaseUtils.queryNumEntries(it, "raw_notifications", where, arrayOf(sbn.key, "${sbn.postTime}")) > 0) return
             it.insertWithOnConflict("raw_notifications", null, ContentValues().apply {
                 put("package", sbn.packageName)
                 put("notif_key", sbn.key)

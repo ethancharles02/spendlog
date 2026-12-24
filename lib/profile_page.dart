@@ -4,10 +4,11 @@ import 'package:flutter/physics.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
 import 'db.dart';
+import 'export_dialog.dart';
 import 'incomes_page.dart';
 import 'listen_page.dart';
 import 'logic.dart';
-import 'main.dart' show Avatar, InfoButton, openPrivacyPolicy, platform, pushPage, restartLocal, signInWithGoogle;
+import 'main.dart' show Avatar, InfoButton, openPrivacyPolicy, platform, pushPage, signInWithGoogle;
 import 'purchases_page.dart' show askText, PurchasesPage;
 
 /// The profile on screen, sharing, and settings. Each settings entry opens its own page.
@@ -185,23 +186,27 @@ class _ProfilePageState extends State<ProfilePage> {
     setState(() {});
   }
 
+  /// Deletes the parts that the user picks. The Spendlog account takes all parts with it.
+  Future<void> _deleteData() async {
+    final picked = await showDialog<Set<String>>(context: context, builder: (context) => const DeleteDialog());
+    if (picked == null || !mounted) return;
+    if (picked.contains('account')) return _deleteAccount();
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _busy = 'deleting');
+    try {
+      await deleteData({for (final k in picked) DataPart.values.byName(k)});
+      if (mounted) Navigator.of(context).popUntil((r) => r.isFirst);
+    } catch (e) {
+      debugPrint('Delete data failed: $e');
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Could not delete the data. Connect to the internet and try again.')),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = null);
+    }
+  }
+
   Future<void> _deleteAccount() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Delete your Spendlog data?'),
-        content: const Text(
-          'This deletes your Spendlog profile with all its purchases, categories, budgets and incomes. '
-          'It removes you from the profiles that others share with you, and the people you share with lose access. '
-          'Your Google account stays. You cannot undo this. Choose your Google account again to confirm.',
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete')),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
     final messenger = ScaffoldMessenger.of(context);
     final user = FirebaseAuth.instance.currentUser!;
     try {
@@ -236,27 +241,6 @@ class _ProfilePageState extends State<ProfilePage> {
       // After a deletion, the menu closes and has no user to show.
       if (mounted && FirebaseAuth.instance.currentUser != null) setState(() => _busy = null);
     }
-  }
-
-  /// Deletes the phone-only profile, then opens an empty one.
-  Future<void> _deleteLocal() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Delete your Spendlog data?'),
-        content: const Text(
-          'This deletes the purchases, categories, budgets and incomes on this phone. You cannot undo this.',
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete')),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    await deleteLocalData();
-    if (mounted) Navigator.of(context).popUntil((r) => r.isFirst);
-    restartLocal.value++;
   }
 
   Future<void> _signOut() async {
@@ -326,49 +310,6 @@ class _ProfilePageState extends State<ProfilePage> {
     if (emails == null) return;
     await sendInvites(emails);
     _load();
-  }
-
-  /// Saves the purchases of a date range as a CSV file. The range starts as this year up to today.
-  Future<void> _export() async {
-    final now = DateTime.now();
-    final range = await showDateRangePicker(
-      context: context,
-      firstDate: DateTime(2000),
-      lastDate: now,
-      initialDateRange: DateTimeRange(start: DateTime(now.year), end: now),
-      helpText: 'Purchases to export',
-      initialEntryMode: DatePickerEntryMode.input,
-    );
-    if (range == null) return;
-    String day(DateTime d) => d.toIso8601String().substring(0, 10);
-    String? message;
-    try {
-      final end = range.end;
-      final list = await purchases(range.start, DateTime(end.year, end.month, end.day + 1), server: true);
-      final (v, c) = (await vendors(), await categories());
-      list.sort((a, b) => a.time.compareTo(b.time));
-      final csv = toCsv([
-        ['Date', 'Name', 'Vendor', 'Category', 'Amount', 'Note', 'Resolved'],
-        for (final p in list)
-          [
-            day(p.time),
-            v[vendorKey(p.vendor)]?.displayName ?? p.vendor,
-            p.vendor,
-            c.where((c) => c.id == p.categoryId).firstOrNull?.name,
-            (p.cents / 100).toStringAsFixed(2),
-            p.note,
-            p.resolved ? 'yes' : 'no',
-          ],
-      ]);
-      final saved = await platform.invokeMethod<bool>('saveTextFile', {
-        'name': 'purchases ${day(range.start)} to ${day(end)}.csv',
-        'text': csv,
-      });
-      if (saved == true) message = 'Exported ${list.length} purchases.';
-    } catch (_) {
-      message = 'Could not export. Connect to the internet and try again.';
-    }
-    if (message != null && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _reload() async {
@@ -503,7 +444,7 @@ class _ProfilePageState extends State<ProfilePage> {
             ListTile(
               leading: const Icon(Icons.file_download_outlined),
               title: const Text('Export to CSV'),
-              onTap: _export,
+              onTap: () => exportCsv(context),
             ),
             if (!isLocal) ...[
               title('Sharing your profile'),
@@ -595,7 +536,7 @@ class _ProfilePageState extends State<ProfilePage> {
             ListTile(
               leading: Icon(Icons.delete_forever_outlined, color: Theme.of(context).colorScheme.error),
               title: Text('Delete Spendlog data', style: TextStyle(color: Theme.of(context).colorScheme.error)),
-              onTap: _busy != null ? null : (isLocal ? _deleteLocal : _deleteAccount),
+              onTap: _busy != null ? null : _deleteData,
             ),
           ],
         ),
@@ -975,6 +916,86 @@ class _SharePageState extends State<SharePage> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Asks what to delete, all of it at first. Returns the picked keys: the names of [DataPart], and 'account'.
+class DeleteDialog extends StatefulWidget {
+  const DeleteDialog({super.key});
+
+  @override
+  State<DeleteDialog> createState() => _DeleteDialogState();
+}
+
+class _DeleteDialogState extends State<DeleteDialog> {
+  static const _labels = {
+    'purchases': ('Purchases', null),
+    'names': ('Remembered names', 'The name of each vendor'),
+    'vendorCategories': ('Remembered categories', 'The category of each vendor'),
+    'categories': ('Categories', 'Purchases become uncategorized'),
+    'budgets': ('Budgets', null),
+    'incomes': ('Incomes', null),
+    'listening': ('Notification listening rules', null),
+    'account': ('Spendlog account', 'Sign-in, sharing and invites. Your Google account stays.'),
+  };
+  final _keys = [
+    for (final k in _labels.keys)
+      if (k != 'account' || !isLocal) k,
+  ];
+  late final _picked = {..._keys};
+
+  // The account takes all data with it, and categories take their budgets and the vendors' categories.
+  bool _implied(String k) =>
+      k != 'account' && _picked.contains('account') ||
+      (k == 'budgets' || k == 'vendorCategories') && _picked.contains('categories');
+  bool _on(String k) => _picked.contains(k) || _implied(k);
+
+  @override
+  Widget build(BuildContext context) {
+    final on = _keys.where(_on).toSet();
+    final error = Theme.of(context).colorScheme.error;
+    return AlertDialog(
+      title: const Text('Delete Spendlog data'),
+      contentPadding: const EdgeInsets.symmetric(vertical: 16),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CheckboxListTile(
+              tristate: true,
+              value: on.length == _keys.length ? true : (on.isEmpty ? false : null),
+              title: const Text('All'),
+              onChanged: (_) => setState(() => on.length == _keys.length ? _picked.clear() : _picked.addAll(_keys)),
+            ),
+            const Divider(height: 1),
+            for (final k in _keys)
+              CheckboxListTile(
+                value: on.contains(k),
+                title: Text(_labels[k]!.$1),
+                subtitle: _labels[k]!.$2 == null ? null : Text(_labels[k]!.$2!),
+                onChanged: _implied(k) ? null : (v) => setState(() => v! ? _picked.add(k) : _picked.remove(k)),
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+              child: Text(
+                [
+                  if (!isLocal) 'This deletes from your own profile.',
+                  'You cannot undo this.',
+                  if (on.contains('account')) 'Choose your Google account again to confirm.',
+                ].join(' '),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        TextButton(
+          onPressed: on.isEmpty ? null : () => Navigator.pop(context, on),
+          child: Text('Delete', style: TextStyle(color: on.isEmpty ? null : error)),
+        ),
+      ],
     );
   }
 }
