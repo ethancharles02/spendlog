@@ -153,17 +153,21 @@ Map<String, int> guessImportColumns(List<String> header) {
 /// The purchases in [data], read with the [columns] of each field. A row without a date or an amount is skipped.
 List<ImportRow> importRows(List<List<String>> data, Map<String, int> columns) => [
   for (final r in data)
-    if ((parseDate(_cell(r, columns['date']) ?? ''), parseAmount(_cell(r, columns['amount']) ?? '')) case (
+    if ((parseDate(csvCell(r, columns['date']) ?? ''), parseAmount(csvCell(r, columns['amount']) ?? '')) case (
       final DateTime day,
       final int cents,
     ))
       if (cents != 0) _importRow(r, columns, day, cents),
 ];
 
-String? _cell(List<String> r, int? i) => i != null && i < r.length && r[i].trim().isNotEmpty ? r[i].trim() : null;
+/// The text of a cell, or null when it is empty. Drops the ' that [toCsv] puts before = + @.
+String? csvCell(List<String> r, int? i) {
+  final s = i != null && i < r.length ? r[i].trim().replaceFirst(RegExp("^'(?=[=+@])"), '') : '';
+  return s.isEmpty ? null : s;
+}
 
 ImportRow _importRow(List<String> r, Map<String, int> c, DateTime day, int cents) {
-  String? at(String f) => _cell(r, c[f]);
+  String? at(String f) => csvCell(r, c[f]);
   final t = RegExp(r'^(\d{1,2}):(\d{2})').firstMatch(at('time') ?? '');
   final name = at('name') ?? at('vendor') ?? 'Unknown';
   return (
@@ -186,12 +190,14 @@ ImportRow _importRow(List<String> r, Map<String, int> c, DateTime day, int cents
 /// Each purchase in the log covers one row, so two equal purchases on one day stay two.
 Set<int> alreadyLogged(List<ImportRow> rows, List<({DateTime time, int cents, String vendor, String? name})> log) {
   bool sameDay(DateTime a, DateTime b) => a.year == b.year && a.month == b.month && a.day == b.day;
+  // A name without letters a-z, such as "76", has an empty vendor key, so its text is compared.
+  String key(String s) => vendorKey(s).isEmpty ? s.trim().toLowerCase() : vendorKey(s);
   final used = <int>{}, found = <int>{};
   for (final (i, r) in rows.indexed) {
-    final keys = {vendorKey(r.vendor), vendorKey(r.name)}..remove('');
+    final keys = {key(r.vendor), key(r.name)}..remove('');
     for (final (j, p) in log.indexed) {
       if (used.contains(j) || p.cents != r.cents || !sameDay(p.time, r.time)) continue;
-      if (!keys.contains(vendorKey(p.vendor)) && !keys.contains(vendorKey(p.name ?? ''))) continue;
+      if (!keys.contains(key(p.vendor)) && !keys.contains(key(p.name ?? ''))) continue;
       used.add(j);
       found.add(i);
       break;
@@ -202,13 +208,15 @@ Set<int> alreadyLogged(List<ImportRow> rows, List<({DateTime time, int cents, St
 
 /// The header row of a purchase file and its data rows. A file without a header row gets empty names.
 ({List<String> header, List<List<String>> data}) importTable(List<List<String>> rows) {
+  bool isData(List<String> r) => r.any((c) => parseDate(c) != null);
   final first = rows.first;
-  if (first.any((c) => parseDate(c) != null)) {
+  if (isData(first)) {
     final width = rows.map((r) => r.length).reduce(max);
     return (header: List.filled(width, ''), data: rows);
   }
   final cols = guessImportColumns(first);
-  final h = cols.containsKey('date') && cols.containsKey('amount') ? 0 : headerIndex(rows);
+  var h = cols.containsKey('date') && cols.containsKey('amount') ? 0 : headerIndex(rows);
+  if (isData(rows[h])) h = 0; // a purchase is never the header
   return (header: rows[h], data: rows.sublist(h + 1));
 }
 

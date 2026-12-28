@@ -165,7 +165,7 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
             'The app logs a purchase when a notification of these apps matches one of its patterns. '
             'An app without patterns logs the first dollar amount of each notification.\n\n'
             'Spendlog never reads text messaging apps, so they are not in the list. '
-            'The apps that you add are saved to your account.',
+            'If you sign in, the apps and patterns that you add are saved to your account.',
           ),
         ],
       ),

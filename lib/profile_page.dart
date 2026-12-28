@@ -128,7 +128,7 @@ class ProfilePage extends StatefulWidget {
 
 class _ProfilePageState extends State<ProfilePage> {
   String? _busy; // 'syncing', 'reloading' or 'deleting' while the sync status shows a spinner
-  List<Profile> _profiles = [];
+  List<Profile> _profiles = lastProfiles;
   List<Invite> _invites = [];
   List<Invite> _sent = [];
   Map<String, String> _people = {};
@@ -431,6 +431,10 @@ class _ProfilePageState extends State<ProfilePage> {
               ListTile(
                 leading: switch (_profiles.where((p) => p.id == profileId).firstOrNull) {
                   final p? => _avatar(p),
+                  null when profileId == me => _avatar((
+                    id: me,
+                    name: FirebaseAuth.instance.currentUser?.displayName ?? '?',
+                  )),
                   null => const Icon(Icons.account_circle_outlined),
                 },
                 title: Text(_profileName(profileId)),
@@ -446,13 +450,13 @@ class _ProfilePageState extends State<ProfilePage> {
             title('Purchase data'),
             ListTile(
               leading: const Icon(Icons.file_download_outlined),
-              title: const Text('Export to CSV'),
-              onTap: () => exportCsv(context),
+              title: const Text('Import from CSV'),
+              onTap: () => importCsv(context),
             ),
             ListTile(
               leading: const Icon(Icons.file_upload_outlined),
-              title: const Text('Import from CSV'),
-              onTap: () => importCsv(context),
+              title: const Text('Export to CSV'),
+              onTap: () => exportCsv(context),
             ),
             if (!isLocal) ...[
               title('Sharing your profile'),

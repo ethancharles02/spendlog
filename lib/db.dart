@@ -247,14 +247,14 @@ Future<void> _saveListening() async {
 /// At sign-in, the account's listen settings replace the phone's. The first time on this phone, the two merge,
 /// so that a phone with only the default app does not replace the apps of another phone.
 Future<void> _loadListening() async {
-  final uid = me;
+  final signOuts = _signOuts;
   final DocumentSnapshot<Map<String, dynamic>> d;
   try {
     d = await _user.get(_server).timeout(const Duration(seconds: 10));
   } catch (_) {
     return; // offline: the next start tries again
   }
-  if (me != uid) return; // signed out meanwhile: the rules must not go to the next account
+  if (signOuts != _signOuts) return; // signed out meanwhile: the rules must not go to the next account
   final l = d.data()?['listening'] as Map?;
   final first = await metaValue('listening_synced') != 1;
   if (l != null) {
@@ -343,7 +343,8 @@ var _offlineUntil = DateTime(0);
 
 /// Reads from the server, or from the phone's copy if the server is not available or does not answer in 3 seconds.
 /// After that, reads use the phone's copy directly for one minute.
-Future<S> _read<S>(Future<S> Function([GetOptions? options]) get) async {
+Future<S> _read<S>(Future<S> Function([GetOptions? options]) get, {bool server = false}) async {
+  if (server) return get(_server).timeout(const Duration(seconds: 10));
   const cache = GetOptions(source: Source.cache);
   if (DateTime.now().isBefore(_offlineUntil)) return get(cache);
   try {
@@ -443,9 +444,18 @@ Future<void> startLocal() async {
   if (data == null) await _saveLocal(fs);
 }
 
+var _signOuts = 0;
+
+/// Deletes the column choices of CSV files. Their keys are the header text of a file, which can hold bank data.
+Future<void> _clearCsvColumns(DatabaseExecutor t) async {
+  await t.delete('prefs', where: "key LIKE 'import_columns %'");
+  await t.delete('csv_mappings');
+}
+
 /// Removes the data of the user from the phone before sign-out, so that the next account does not see it.
 /// Changes not sent yet are lost: after sign-out, Firestore can no longer send them.
 Future<void> clearForSignOut() async {
+  _signOuts++;
   await _clearCopy();
   // The alert text and the listen settings of this user must not go to the next user of the phone.
   await db.rawUpdate('UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL');
@@ -454,11 +464,10 @@ Future<void> clearForSignOut() async {
     await t.delete('listen_apps');
     await t.delete('meta', where: "key IN ('listening_off', 'listening_synced')");
     await _seedListening(t);
-    // Column choices are saved by the header text of a file.
-    await t.delete('prefs', where: "key LIKE 'import_columns %'");
-    await t.delete('csv_mappings');
+    await _clearCsvColumns(t);
   });
   lastVendors = {};
+  lastProfiles = [];
   lastCategories = [];
   _pending = 0;
   _showPending();
@@ -545,6 +554,7 @@ Future<int> startSession(User user) async {
   me = profileId = user.uid;
   _deleting = false;
   lastVendors = {};
+  lastProfiles = [];
   lastCategories = [];
   _earlierPending = true;
   _showPending();
@@ -751,8 +761,18 @@ Future<List<Purchase>> purchases(DateTime from, DateTime to, {bool server = fals
   final q = _col('purchases')
       .where('time', isGreaterThanOrEqualTo: from.millisecondsSinceEpoch)
       .where('time', isLessThan: to.millisecondsSinceEpoch);
-  final s = server ? await q.get(_server).timeout(const Duration(seconds: 10)) : await _read(q.get);
+  final s = await _read(q.get, server: server);
   return [for (final d in s.docs) _purchase(d)];
+}
+
+/// The newest purchase from [from] until [to], or null when there is none.
+Future<Purchase?> newestPurchase(DateTime from, DateTime to) async {
+  final q = _col('purchases')
+      .where('time', isGreaterThanOrEqualTo: from.millisecondsSinceEpoch)
+      .where('time', isLessThan: to.millisecondsSinceEpoch)
+      .orderBy('time', descending: true)
+      .limit(1);
+  return (await _read(q.get)).docs.map(_purchase).firstOrNull;
 }
 
 Future<List<Purchase>> categoryPurchases(int categoryId) async => [
@@ -813,13 +833,16 @@ void stopWatching() {
 var lastVendors = <String, Vendor>{};
 var lastCategories = <Category>[];
 
-Future<Map<String, Vendor>> vendors() async => lastVendors = {
-  for (final d in (await _read(_col('vendors').get)).docs)
+/// The result of the last profiles(), so that the Profile menu opens with the picture and the name.
+var lastProfiles = <Profile>[];
+
+Future<Map<String, Vendor>> vendors({bool server = false}) async => lastVendors = {
+  for (final d in (await _read(_col('vendors').get, server: server)).docs)
     d.id: (key: d.id, displayName: d['displayName'] as String?, categoryId: d['categoryId'] as int?),
 };
 
-Future<List<Category>> categories() async => lastCategories = [
-  for (final d in (await _read(_col('categories').get)).docs)
+Future<List<Category>> categories({bool server = false}) async => lastCategories = [
+  for (final d in (await _read(_col('categories').get, server: server)).docs)
     (id: int.parse(d.id), name: d['name'] as String, budgetCents: d['budgetCents'] as int?),
 ]..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 
@@ -854,19 +877,20 @@ Future<void> savePurchase({
 /// Adds imported purchases to the selected profile. A category goes to the category of the same name,
 /// which is added when missing. A vendor that the profile does not know yet gets the name and category.
 Future<void> importPurchases(List<ImportRow> rows) async {
-  final ids = {for (final c in await categories()) c.name.toLowerCase(): c.id};
-  final known = (await vendors()).keys.toSet();
+  final target = profileId; // the user can switch the profile while this reads
+  final (cats, known) = await (categories(), vendors()).wait;
+  final ids = {for (final c in cats) c.name.toLowerCase(): c.id};
   final ops = <void Function(WriteBatch)>[];
   final newVendors = <String, Map<String, Object?>>{};
   for (final r in [...rows]..sort((a, b) => a.time.compareTo(b.time))) {
     final name = r.category;
     if (name != null && !ids.containsKey(name.toLowerCase())) {
       final id = ids[name.toLowerCase()] = _newId();
-      ops.add((b) => b.set(_col('categories').doc('$id'), {'name': name, 'budgetCents': null}));
+      ops.add((b) => b.set(_col('categories', target).doc('$id'), {'name': name, 'budgetCents': null}));
     }
     final categoryId = name == null ? null : ids[name.toLowerCase()];
     ops.add(
-      (b) => b.set(_col('purchases').doc('${_newId()}'), {
+      (b) => b.set(_col('purchases', target).doc('${_newId()}'), {
         'cents': r.cents,
         'vendor': r.vendor,
         'time': r.time.millisecondsSinceEpoch,
@@ -879,10 +903,10 @@ Future<void> importPurchases(List<ImportRow> rows) async {
     );
     // A vendor in several rows gets the name and category of the newest one.
     final key = vendorKey(r.vendor);
-    if (key.isNotEmpty && !known.contains(key)) newVendors[key] = {'displayName': r.name, 'categoryId': categoryId};
+    if (key.isNotEmpty && !known.containsKey(key)) newVendors[key] = {'displayName': r.name, 'categoryId': categoryId};
   }
   for (final MapEntry(:key, :value) in newVendors.entries) {
-    ops.add((b) => b.set(_col('vendors').doc(key), value));
+    ops.add((b) => b.set(_col('vendors', target).doc(key), value));
   }
   _send(ops);
   lastCategories = [];
@@ -1036,6 +1060,7 @@ Future<void> deleteData(Set<DataPart> parts) async {
     await db.rawUpdate('UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL');
   }
   if (has(DataPart.purchases)) {
+    await _clearCsvColumns(db);
     await setMeta('unseen', 0);
     await platform.invokeMethod('updateNotice');
   }
@@ -1120,7 +1145,7 @@ Future<Map<int?, int>> totals(DateTime from, DateTime to) async {
 }
 
 /// The user's own profile first, then the profiles shared with them.
-Future<List<Profile>> profiles() async => [
+Future<List<Profile>> profiles() async => lastProfiles = [
   for (final d in (await _read(_fs.collection('profiles').where('members', arrayContains: me).get)).docs)
     (id: d.id, name: d['name'] as String),
 ]..sort((a, b) => a.id == me ? -1 : (b.id == me ? 1 : a.name.compareTo(b.name)));

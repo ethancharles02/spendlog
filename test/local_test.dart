@@ -235,6 +235,9 @@ void main() {
     expect((await categories()).length, 10); // the 9 first ones and Housing
     expect((await vendors())[vendorKey('PAYPAL *GAME SHOP')]?.displayName, 'Game Shop');
 
+    final newest = (await purchases(DateTime(2026), DateTime(2027))).reduce((a, b) => a.time.isAfter(b.time) ? a : b);
+    expect((await newestPurchase(DateTime(2026), DateTime(2027)))?.id, newest.id);
+    expect(await newestPurchase(DateTime(2020), DateTime(2021)), null);
     // A second import does not change what a vendor already remembers.
     await importPurchases(
       importRows(parseCsv('Date,Name,Vendor,Amount\n2026-02-09,Other Name,PAYPAL *GAME SHOP,5.00\n').sublist(1), {

@@ -249,4 +249,23 @@ void csvTests() {
     ];
     expect(alreadyLogged(row, log), {0});
   });
+
+  test('an export imports again without duplicates or added quotes', () {
+    final file = toCsv([
+      ['Date', 'Vendor', 'Amount', 'Note'],
+      ['2026-01-02', '76', '40.00', '@home'],
+    ]);
+    final t = importTable(parseCsv(file));
+    final row = importRows(t.data, guessImportColumns(t.header));
+    expect(row.single.note, '@home');
+    final log = [(time: DateTime(2026, 1, 2, 8), cents: 4000, vendor: '76', name: null)];
+    expect(alreadyLogged(row, log), {0});
+    expect(alreadyLogged(row, [(time: DateTime(2026, 1, 2), cents: 4000, vendor: '7-11', name: null)]), isEmpty);
+  });
+
+  test('importTable never uses a purchase as the header', () {
+    final t = importTable(parseCsv('Posted,Payee,Charge,Memo\n2026-01-02,Cafe,1.00\n2026-01-03,Cafe,2.00\n'));
+    expect(t.header, ['Posted', 'Payee', 'Charge', 'Memo']);
+    expect(t.data.length, 2);
+  });
 }
