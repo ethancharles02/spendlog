@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'db.dart';
 import 'logic.dart';
-import 'main.dart' show platform;
+import 'main.dart' show platform, say;
 import 'spinner.dart';
 
 const _offAtFirst = {'time', 'source'};
@@ -15,7 +15,6 @@ typedef _Setup = ({DateTimeRange range, List<String> columns, bool header});
 Future<void> exportCsv(BuildContext context) async {
   final setup = await showDialog<_Setup>(context: context, builder: (_) => const _ExportDialog());
   if (setup == null || !context.mounted) return;
-  final messenger = ScaffoldMessenger.of(context);
   final (start, end) = (setup.range.start, setup.range.end);
   String? message;
   try {
@@ -41,7 +40,7 @@ Future<void> exportCsv(BuildContext context) async {
   } catch (_) {
     message = 'Could not export. Connect to the internet and try again.';
   }
-  if (message != null) messenger.showSnackBar(SnackBar(content: Text(message)));
+  if (message != null) say(message);
 }
 
 String _day(DateTime d) => d.toIso8601String().substring(0, 10);

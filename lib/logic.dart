@@ -348,6 +348,12 @@ int? parseAmount(String s) {
   return (negative ? -1 : 1) * (v * 100).round();
 }
 
+/// Reads a typed amount that is zero or more, as cents. Null if the text is not such an amount.
+int? typedCents(String s) {
+  final v = double.tryParse(s.replaceAll(RegExp(r'[$,\s]'), ''));
+  return v == null || !v.isFinite || v < 0 ? null : (v * 100).round();
+}
+
 /// True when most amounts in [column] are negative, so charges are probably negative.
 bool guessChargesNegative(List<List<String>> rows, int column) {
   var neg = 0, pos = 0;

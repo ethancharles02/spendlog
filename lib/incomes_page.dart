@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 
 import 'db.dart';
 import 'logic.dart';
+import 'main.dart' show say;
+import 'spinner.dart';
 
-/// Asks for an income amount and note. Returns null when cancelled or the amount is not more than zero.
+/// Asks for an income amount and note. Returns null when cancelled. OK works only with an amount more than zero.
 Future<({int cents, String note})?> askIncome(BuildContext context, String title, [Income? current]) async {
   final amount = TextEditingController(text: current == null ? '' : (current.cents / 100).toStringAsFixed(2));
   final note = TextEditingController(text: current?.note ?? '');
@@ -11,6 +13,7 @@ Future<({int cents, String note})?> askIncome(BuildContext context, String title
     context: context,
     builder: (ctx) => AlertDialog(
       title: Text(title),
+      scrollable: true, // room for both fields above the keyboard with a large font
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -29,20 +32,24 @@ Future<({int cents, String note})?> askIncome(BuildContext context, String title
       ),
       actions: [
         TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-        TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('OK')),
+        ListenableBuilder(
+          listenable: amount,
+          builder: (_, _) => TextButton(
+            onPressed: (typedCents(amount.text) ?? 0) > 0 ? () => Navigator.pop(ctx, true) : null,
+            child: const Text('OK'),
+          ),
+        ),
       ],
     ),
   );
-  final value = double.tryParse(amount.text.replaceAll(RegExp(r'[$,\s]'), ''));
-  if (ok != true || value == null || value <= 0) return null;
-  return (cents: (value * 100).round(), note: note.text.trim());
+  return ok == true ? (cents: typedCents(amount.text)!, note: note.text.trim()) : null;
 }
 
 /// Green for a gain, red for a loss, the normal text color for zero.
 Color? netColor(BuildContext context, int cents) {
   if (cents == 0) return null;
   if (cents < 0) return Theme.of(context).colorScheme.error;
-  return Theme.of(context).brightness == Brightness.dark ? Colors.green.shade300 : Colors.green.shade700;
+  return Theme.of(context).brightness == Brightness.dark ? Colors.green.shade300 : Colors.green.shade800;
 }
 
 /// A row for one income. Tap to edit, or use the bin to delete.
@@ -56,8 +63,20 @@ Widget incomeTile(BuildContext context, Income i, VoidCallback onChanged) => Lis
         tooltip: 'Delete income',
         icon: const Icon(Icons.delete_outline),
         onPressed: () async {
+          final profile = profileId;
           await deleteIncome(i.id);
           onChanged();
+          say(
+            'Deleted ${i.note.isEmpty ? 'income' : i.note}.',
+            action: SnackBarAction(
+              label: 'Undo',
+              onPressed: () async {
+                if (profile != profileId) return;
+                await saveIncome(id: i.id, month: i.month, cents: i.cents, note: i.note);
+                onChanged();
+              },
+            ),
+          );
         },
       ),
     ],
@@ -81,7 +100,7 @@ class IncomesPage extends StatefulWidget {
 
 class _IncomesPageState extends State<IncomesPage> {
   List<Income> _incomes = [];
-  bool _loaded = false;
+  bool _loaded = false, _failed = false;
 
   int get _key => monthKey(widget.month);
 
@@ -91,16 +110,24 @@ class _IncomesPageState extends State<IncomesPage> {
     _load();
   }
 
+  int _newest = 0; // a slow older load must not undo a newer change
+
+  void _retry() {
+    setState(() => _failed = false);
+    _load();
+  }
+
   Future<void> _load() async {
+    final load = ++_newest;
     final List<Income> i;
     try {
       i = await incomes();
     } catch (e) {
       if (loadFailed(e) && mounted) return _load();
-      if (mounted) setState(() => _loaded = true); // ends the spinner
+      if (mounted) setState(() => _failed = true);
       return;
     }
-    if (!mounted) return;
+    if (!mounted || load != _newest) return;
     setState(() {
       _loaded = true;
       _incomes = i;
@@ -111,7 +138,7 @@ class _IncomesPageState extends State<IncomesPage> {
     final r = await askIncome(context, 'One-time income');
     if (r == null) return;
     await saveIncome(month: _key, cents: r.cents, note: r.note);
-    _load();
+    afterSave(_load);
   }
 
   @override
@@ -127,7 +154,7 @@ class _IncomesPageState extends State<IncomesPage> {
         child: const Icon(Icons.add),
       ),
       body: !_loaded
-          ? const Center(child: CircularProgressIndicator())
+          ? Loading(failed: _failed, retry: _retry)
           : ListView(
               padding: const EdgeInsets.only(bottom: 88),
               children: [
@@ -140,7 +167,7 @@ class _IncomesPageState extends State<IncomesPage> {
                 if (defaults.isEmpty) const ListTile(title: Text('None')),
                 const Divider(),
                 ListTile(title: Text('This month only', style: primary)),
-                for (final i in oneTime) incomeTile(context, i, _load),
+                for (final i in oneTime) incomeTile(context, i, () => afterSave(_load)),
                 if (oneTime.isEmpty) const ListTile(title: Text('None. Tap + to add one.')),
               ],
             ),

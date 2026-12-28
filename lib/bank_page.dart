@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show AccountButton, InfoButton, platform, pushPage, shownTab;
+import 'main.dart' show AccountButton, InfoButton, platform, pushPage, say, shownTab;
 import 'purchases_page.dart' show openPurchaseForm;
 import 'spinner.dart';
 
@@ -50,11 +50,11 @@ class _BankPageState extends State<BankPage> with DragSelect {
     try {
       text = await withSpinner(context, 'Opening the file…', () => platform.invokeMethod<String>('pickTextFile'));
     } on Exception catch (e) {
-      return _say('Could not read that file: $e');
+      return say('Could not read that file: $e');
     }
     if (text == null) return;
     final rows = parseCsv(text);
-    if (rows.length < 2) return _say('That file has no data rows.');
+    if (rows.length < 2) return say('That file has no data rows.');
     final h = headerIndex(rows);
     final header = rows[h], data = rows.sublist(h + 1);
     final mapping = await csvMapping(header) ?? await _chooseColumns(header, data, null);
@@ -64,7 +64,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
       _data = data;
       _mapping = mapping;
     });
-    _match();
+    await withSpinner(context, 'Matching…', _match);
   }
 
   Future<CsvMapping?> _chooseColumns(List<String> header, List<List<String>> data, CsvMapping? initial) async {
@@ -75,13 +75,16 @@ class _BankPageState extends State<BankPage> with DragSelect {
 
   Future<void> _changeColumns() async {
     final m = await _chooseColumns(_header!, _data, _mapping);
-    if (m == null) return;
+    if (m == null || !mounted) return;
     _mapping = m;
-    _match();
+    await withSpinner(context, 'Matching…', _match);
   }
+
+  int _newest = 0; // a slow older match must not undo a newer change
 
   Future<void> _match() async {
     if (_mapping == null) return;
+    final match = ++_newest;
     final profile = profileId;
     if (_matchedProfile != null && _matchedProfile != profile) {
       // Purchase ids of another profile mean nothing here.
@@ -113,7 +116,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
     ], skip: (b, i) => _rejected.contains((b, logged[i].id)));
     final unmatched = r.unmatched..sort((a, b) => b.date.compareTo(a.date));
     final pairs = [for (final (b, i) in r.matched) (b, logged[i])]..sort((x, y) => y.$1.date.compareTo(x.$1.date));
-    if (!mounted || profile != profileId) return;
+    if (!mounted || profile != profileId || match != _newest) return;
     setState(() {
       _matchedProfile = profile;
       _lines = lines;
@@ -135,7 +138,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
 
   Future<void> _confirmSelected() async {
     await markResolved(selected);
-    _match();
+    afterSave(_match);
   }
 
   void _rejectSelected() {
@@ -143,7 +146,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
       for (final (b, p) in _pairs)
         if (selected.contains(p.id)) (b, p.id),
     ]);
-    _match();
+    afterSave(_match);
   }
 
   /// The bank line and the logged purchase side by side. A match to check has a check mark that tap toggles.
@@ -181,9 +184,9 @@ class _BankPageState extends State<BankPage> with DragSelect {
                     semanticLabel: isSelected ? 'Selected' : 'Not selected',
                   ),
                 ),
-              side('BANK', b.description, b.date, b.cents),
+              side('Bank', b.description, b.date, b.cents),
               const SizedBox(width: 12),
-              side('YOUR LOG', _vendors[vendorKey(p.vendor)]?.displayName ?? p.vendor, p.time, p.cents),
+              side('Your log', _vendors[vendorKey(p.vendor)]?.displayName ?? p.vendor, p.time, p.cents),
             ],
           ),
         ),
@@ -193,11 +196,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
 
   Future<void> _add(BankLine b) async {
     await openPurchaseForm(context, draft: b);
-    _match();
-  }
-
-  void _say(String message) {
-    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    afterSave(_match);
   }
 
   @override
@@ -225,6 +224,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
             'Not in your log: tap a charge that you made to add it. '
             'Check any charge that you do not recognize with your bank.',
           ),
+          IconButton(tooltip: 'Import CSV', icon: const Icon(Icons.file_download_outlined), onPressed: _import),
           if (_header != null)
             IconButton(
               tooltip: 'Change columns',
@@ -237,29 +237,43 @@ class _BankPageState extends State<BankPage> with DragSelect {
       bottomNavigationBar: toCheck.isEmpty
           ? null
           : BottomAppBar(
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  TextButton(onPressed: selected.isEmpty ? null : _rejectSelected, child: const Text('Not a match')),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    onPressed: selected.isEmpty ? null : _confirmSelected,
-                    child: Text('Confirm resolved (${selected.length})'),
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    children: [
+                      TextButton(
+                        onPressed: selected.isEmpty ? null : _rejectSelected,
+                        child: const Text('Not a match'),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: selected.isEmpty ? null : _confirmSelected,
+                        child: Text('Confirm resolved (${selected.length})'),
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _import,
-        icon: const Icon(Icons.upload_file),
-        label: const Text('Import CSV'),
-      ),
       body: _header == null
-          ? const Padding(
-              padding: EdgeInsets.all(16),
-              child: Text(
-                'Download a CSV of your transactions from your bank website, then import it here. '
-                'The app lists the charges that are not in your log.',
+          ? Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Download a CSV of your transactions from your bank website, then import it here. '
+                    'The app lists the charges that are not in your log.',
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: _import,
+                    icon: const Icon(Icons.file_download_outlined),
+                    label: const Text('Import CSV'),
+                  ),
+                ],
               ),
             )
           : _matchedProfile != profileId
@@ -268,7 +282,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
               ListView(
                 key: selectionListKey,
                 controller: selectionScroll,
-                padding: const EdgeInsets.only(bottom: 88),
+                padding: const EdgeInsets.only(bottom: 16),
                 children: [
                   ListTile(
                     title: Text('${charges - missing.length} of $charges charges match your log'),
@@ -372,7 +386,7 @@ class _ColumnsPageState extends State<ColumnsPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Choose columns')),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(16) + EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom),
         children: [
           const Text('Pick the column that holds each value. The app remembers this for files from the same bank.'),
           const SizedBox(height: 16),

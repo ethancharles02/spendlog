@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
@@ -27,8 +29,8 @@ Future<void> main() async {
   await loadSkippedSignIn();
   runApp(
     MaterialApp(
-      navigatorKey: _navigator,
-      scaffoldMessengerKey: messenger,
+      navigatorKey: navigator,
+      scaffoldMessengerKey: _layers.first,
       debugShowCheckedModeBanner: false,
       title: 'Spendlog',
       theme: ThemeData(colorSchemeSeed: Colors.teal),
@@ -41,7 +43,7 @@ Future<void> main() async {
           if (user?.uid != _shownUser) {
             // A new session closes the pages of the old one, such as the Profile menu.
             _shownUser = user?.uid;
-            WidgetsBinding.instance.addPostFrameCallback((_) => _navigator.currentState?.popUntil((r) => r.isFirst));
+            WidgetsBinding.instance.addPostFrameCallback((_) => closePages());
           }
           return ListenableBuilder(
             listenable: skippedSignIn,
@@ -55,9 +57,36 @@ Future<void> main() async {
   );
 }
 
-final _navigator = GlobalKey<NavigatorState>();
+/// Public for tests.
+final navigator = GlobalKey<NavigatorState>();
 String? _shownUser;
-final messenger = GlobalKey<ScaffoldMessengerState>();
+
+/// Closes all pages above the tabs.
+void closePages() => navigator.currentState?.popUntil((r) => r.isFirst);
+
+/// The messengers of the main screen and of the pages open above it, the front one last.
+final _layers = [GlobalKey<ScaffoldMessengerState>()];
+
+/// Opens [page] with its own messenger. With one messenger for all, a message shows on every open page.
+Future<T?> onLayer<T>(Widget page, Future<T?> Function(Widget page) open) {
+  final key = GlobalKey<ScaffoldMessengerState>();
+  _layers.add(key);
+  return open(ScaffoldMessenger(key: key, child: page)).whenComplete(() => _layers.remove(key));
+}
+
+/// Shows a message at the bottom of the front page. A page that closes at this moment does not count.
+void say(String text, {SnackBarAction? action}) => Timer.run(() {
+  final front = _layers.reversed.map((k) => k.currentState).nonNulls.firstOrNull;
+  if (action != null) front?.clearSnackBars(); // its button is for the last thing that the user did
+  front?.showSnackBar(
+    SnackBar(
+      content: Text(text),
+      action: action,
+      persist: false,
+      duration: Duration(seconds: action == null ? 4 : 10), // time to read it and to reach the button
+    ),
+  );
+});
 
 /// An ⓘ button that shows the help of a page or a field, so the help stays out of the way.
 class InfoButton extends StatelessWidget {
@@ -113,7 +142,7 @@ Future<void> signInWithGoogle() async {
   }
   // Signed in anyway, for example by an earlier attempt: no error to show.
   if (error == null || FirebaseAuth.instance.currentUser != null) return;
-  messenger.currentState?.showSnackBar(SnackBar(content: Text('Sign-in failed: $error')));
+  say('Sign-in failed: $error');
 }
 
 /// Shown when nobody is signed in, until the user signs in or chooses to go on without an account.
@@ -195,7 +224,8 @@ Future<void> askNotificationAccess(BuildContext context) async {
     builder: (context) => AlertDialog(
       title: const Text('Allow Spendlog to read notifications?'),
       content: const Text(
-        'Spendlog reads the notifications of the apps in its Notification listening list. '
+        'Spendlog reads the notifications of the apps in its Notification listening list, '
+        'also when Spendlog is closed. '
         'At first, the list has Discover. You can change the list in the Profile menu. '
         'Spendlog keeps the notifications with a dollar amount on this phone. '
         'It saves the amount, vendor and time of each purchase. If you sign in, they go to your account, '
@@ -241,11 +271,7 @@ class _SessionState extends State<Session> {
     if (user == null) return startLocal();
     final moved = await startSession(user);
     if (moved > 0) {
-      messenger.currentState?.showSnackBar(
-        SnackBar(
-          content: Text(moved == 1 ? 'Added 1 purchase from this phone.' : 'Added $moved purchases from this phone.'),
-        ),
-      );
+      say(moved == 1 ? 'Added 1 purchase from this phone.' : 'Added $moved purchases from this phone.');
     }
   }
 
@@ -294,6 +320,7 @@ class _HomeState extends State<Home> {
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
         onDestinationSelected: (i) {
+          ScaffoldMessenger.of(context).clearSnackBars(); // a message belongs to the tab that it came from
           setState(() => _tab = i);
           shownTab.value = i;
         },
@@ -353,8 +380,10 @@ bool _pushing = false;
 Future<T?> pushPage<T>(BuildContext context, Widget page) {
   if (_pushing) return Future.value();
   _pushing = true;
-  final route = MaterialPageRoute<T>(builder: (_) => page);
-  final result = Navigator.push(context, route);
-  Future.delayed(route.transitionDuration, () => _pushing = false); // known only once pushed
-  return result;
+  return onLayer(page, (page) {
+    final route = MaterialPageRoute<T>(builder: (_) => page);
+    final result = Navigator.push(context, route);
+    Future.delayed(route.transitionDuration, () => _pushing = false); // known only once pushed
+    return result;
+  });
 }

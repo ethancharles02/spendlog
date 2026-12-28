@@ -22,6 +22,7 @@ typedef OnPeriod = void Function(DateTime month, bool wholeYear);
   final now = thisMonth();
   return (
     title: TextButton.icon(
+      style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8)),
       onPressed: () async {
         final picked = await showDialog<({DateTime month, bool wholeYear})>(
           context: context,
@@ -31,7 +32,11 @@ typedef OnPeriod = void Function(DateTime month, bool wholeYear);
       },
       icon: const Icon(Icons.arrow_drop_down),
       iconAlignment: IconAlignment.end,
-      label: Text(wholeYear ? '${month.year}' : formatMonth(month), style: Theme.of(context).textTheme.titleLarge),
+      // Smaller on a narrow screen, where the buttons leave little room.
+      label: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(wholeYear ? '${month.year}' : formatMonth(month), style: Theme.of(context).textTheme.titleLarge),
+      ),
     ),
     actions: [
       IconButton(
@@ -51,6 +56,26 @@ typedef OnPeriod = void Function(DateTime month, bool wholeYear);
   );
 }
 
+/// AppBar button for a menu with the sorts and the two directions, with a check mark at the current ones.
+Widget sortMenu<T>(
+  T sort,
+  Map<T, String> labels, {
+  required bool descending,
+  required ValueChanged<T> onSort,
+  required ValueChanged<bool> onDirection,
+}) => PopupMenuButton<VoidCallback>(
+  tooltip: 'Sort',
+  icon: const Icon(Icons.sort),
+  onSelected: (choose) => choose(),
+  itemBuilder: (_) => [
+    for (final MapEntry(key: s, value: label) in labels.entries)
+      CheckedPopupMenuItem(value: () => onSort(s), checked: s == sort, child: Text(label)),
+    const PopupMenuDivider(),
+    for (final (down, label) in [(false, 'Ascending'), (true, 'Descending')])
+      CheckedPopupMenuItem(value: () => onDirection(down), checked: down == descending, child: Text(label)),
+  ],
+);
+
 /// A year with arrows above a grid of its 12 months. Future months are disabled.
 /// Pops `(month: m, wholeYear: false)`, or `(month: January, wholeYear: true)` for the whole year.
 class MonthPicker extends StatefulWidget {
@@ -69,6 +94,7 @@ class _MonthPickerState extends State<MonthPicker> {
   @override
   Widget build(BuildContext context) {
     final now = DateTime.now();
+    Widget name(int m) => FittedBox(fit: BoxFit.scaleDown, child: Text(months[m - 1])); // fits with a large font
     void pick(DateTime m, bool wholeYear) => Navigator.pop(context, (month: m, wholeYear: wholeYear));
     final yearPicked = widget.wholeYear && widget.initial.year == _year;
     return AlertDialog(
@@ -98,10 +124,10 @@ class _MonthPickerState extends State<MonthPicker> {
               Padding(
                 padding: const EdgeInsets.all(4),
                 child: !widget.wholeYear && DateTime(_year, m) == widget.initial
-                    ? FilledButton(onPressed: () => pick(DateTime(_year, m), false), child: Text(months[m - 1]))
+                    ? FilledButton(onPressed: () => pick(DateTime(_year, m), false), child: name(m))
                     : TextButton(
                         onPressed: DateTime(_year, m).isAfter(now) ? null : () => pick(DateTime(_year, m), false),
-                        child: Text(months[m - 1]),
+                        child: name(m),
                       ),
               ),
           ],

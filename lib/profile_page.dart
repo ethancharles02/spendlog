@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -9,65 +11,74 @@ import 'import_page.dart';
 import 'incomes_page.dart';
 import 'listen_page.dart';
 import 'logic.dart';
-import 'main.dart' show Avatar, InfoButton, openPrivacyPolicy, platform, pushPage, signInWithGoogle;
+import 'main.dart' show Avatar, InfoButton, onLayer, openPrivacyPolicy, platform, pushPage, say, signInWithGoogle;
+import 'names_page.dart';
 import 'purchases_page.dart' show askText, PurchasesPage;
 import 'spinner.dart';
 
-/// The profile on screen, sharing, and settings. Each settings entry opens its own page.
-/// Opens [page] in a pull-up sheet over most of the screen.
+/// Most of a phone's width, but not more than Material's maximum for a side sheet.
+double _panelWidth(BuildContext context) => min(MediaQuery.sizeOf(context).width * 0.9, 400);
+
 /// Opens [page] from the right. A tap beside it or a swipe to the right closes it.
-Future<T?> openPanel<T>(BuildContext context, Widget page) => showGeneralDialog<T>(
-  context: context,
-  barrierLabel: 'Close',
-  barrierColor: Colors.black54,
-  transitionDuration: const Duration(milliseconds: 250),
-  transitionBuilder: (_, _, _, child) => child, // the panel slides itself, below
-  pageBuilder: (ctx, animation, _) => Stack(
-    children: [
-      // Taps beside the panel close it only once it is open, so a double tap does not close it at once.
-      Positioned.fill(
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: () {
-            if (animation.isCompleted) Navigator.pop(ctx);
-          },
+Future<T?> openPanel<T>(BuildContext context, Widget page) => onLayer(
+  page,
+  (page) => showGeneralDialog<T>(
+    context: context,
+    barrierLabel: 'Close',
+    barrierColor: Colors.black54,
+    transitionDuration: const Duration(milliseconds: 250),
+    transitionBuilder: (_, _, _, child) => child, // the panel slides itself, below
+    pageBuilder: (ctx, animation, _) => Stack(
+      children: [
+        // Taps beside the panel close it only once it is open, so a double tap does not close it at once.
+        Positioned.fill(
+          child: Semantics(
+            label: 'Close',
+            button: true,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                if (animation.isCompleted) Navigator.pop(ctx);
+              },
+            ),
+          ),
         ),
-      ),
-      SlideTransition(
-        position: Tween(
-          begin: const Offset(1, 0),
-          end: Offset.zero,
-        ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-        child: Align(
-          alignment: Alignment.centerRight,
-          child: _SlideToClose(
-            child: SizedBox(
-              width: MediaQuery.sizeOf(ctx).width * 0.9,
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  // Off screen to the right. It covers the gap when a panel thrown open moves past its place.
-                  Positioned(
-                    top: 0,
-                    bottom: 0,
-                    left: MediaQuery.sizeOf(ctx).width * 0.9,
-                    width: MediaQuery.sizeOf(ctx).width * 0.5,
-                    child: ColoredBox(color: Theme.of(ctx).scaffoldBackgroundColor),
-                  ),
-                  Material(
-                    clipBehavior: Clip.antiAlias,
-                    shape: const RoundedRectangleBorder(
-                      borderRadius: BorderRadius.horizontal(left: Radius.circular(16)),
+        SlideTransition(
+          position: Tween(
+            begin: const Offset(1, 0),
+            end: Offset.zero,
+          ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: _SlideToClose(
+              child: SizedBox(
+                width: _panelWidth(ctx),
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    // Off screen to the right. It covers the gap when a panel thrown open moves past its place.
+                    Positioned(
+                      top: 0,
+                      bottom: 0,
+                      left: _panelWidth(ctx),
+                      width: MediaQuery.sizeOf(ctx).width * 0.5,
+                      child: ColoredBox(color: Theme.of(ctx).scaffoldBackgroundColor),
                     ),
-                    child: SafeArea(top: false, child: page), // above the navigation bar
-                  ),
-                ],
+                    Material(
+                      clipBehavior: Clip.antiAlias,
+                      shape: const RoundedRectangleBorder(
+                        borderRadius: BorderRadius.horizontal(left: Radius.circular(16)),
+                      ),
+                      child: SafeArea(top: false, child: page), // above the navigation bar
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
         ),
-      ),
-    ],
+      ],
+    ),
   ),
 );
 
@@ -147,6 +158,12 @@ class _ProfilePageState extends State<ProfilePage> {
     return name.isEmpty || name == email ? email : '$name ($email)';
   }
 
+  /// The email of the owner of a shared profile, because two people can have the same name.
+  Widget? _ownerEmail(String id) {
+    final email = _profiles.where((p) => p.id == id).firstOrNull?.email;
+    return id == me || email == null ? null : Text(email);
+  }
+
   String _profileName(String id) {
     final p = _profiles.where((p) => p.id == id).firstOrNull;
     if (id == me) return 'Your profile';
@@ -184,6 +201,7 @@ class _ProfilePageState extends State<ProfilePage> {
               ListTile(
                 leading: _avatar(p),
                 title: Text(_profileName(p.id)),
+                subtitle: _ownerEmail(p.id),
                 trailing: p.id == profileId ? const Icon(Icons.check) : null,
                 onTap: () => Navigator.pop(context, p.id),
               ),
@@ -192,8 +210,6 @@ class _ProfilePageState extends State<ProfilePage> {
       ),
     );
     if (id == null || id == profileId) return;
-    lastVendors = {}; // they belong to the profile that was open
-    lastCategories = [];
     await selectProfile(id);
     setState(() {});
   }
@@ -203,20 +219,16 @@ class _ProfilePageState extends State<ProfilePage> {
     final picked = await showDialog<Set<String>>(context: context, builder: (context) => const DeleteDialog());
     if (picked == null || !mounted) return;
     if (picked.contains('account')) return _deleteAccount();
-    final messenger = ScaffoldMessenger.of(context);
     try {
       await withSpinner(context, 'Deleting…', () => deleteData({for (final k in picked) DataPart.values.byName(k)}));
       if (mounted) Navigator.of(context).popUntil((r) => r.isFirst);
     } catch (e) {
       debugPrint('Delete data failed: $e');
-      messenger.showSnackBar(
-        const SnackBar(content: Text('Could not delete the data. Connect to the internet and try again.')),
-      );
+      say('Could not delete the data. Connect to the internet and try again.');
     }
   }
 
   Future<void> _deleteAccount() async {
-    final messenger = ScaffoldMessenger.of(context);
     final user = FirebaseAuth.instance.currentUser!;
     var dataGone = false;
     try {
@@ -233,24 +245,22 @@ class _ProfilePageState extends State<ProfilePage> {
       });
     } on GoogleSignInException catch (e) {
       if (e.code != GoogleSignInExceptionCode.canceled) {
-        messenger.showSnackBar(SnackBar(content: Text('Could not delete the data: ${e.description ?? e.code.name}')));
+        say('Could not delete the data: ${e.description ?? e.code.name}');
       }
     } on FirebaseAuthException catch (e) {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(
-            dataGone
-                ? 'Your data is deleted, but not your sign-in. Try again.'
-                : e.code == 'user-mismatch'
-                ? 'Choose the Google account that you signed in with.'
-                : 'Could not delete the data: ${e.message ?? e.code}',
-          ),
-        ),
+      say(
+        dataGone
+            ? 'Your data is deleted, but not your sign-in. Try again.'
+            : e.code == 'user-mismatch'
+            ? 'Choose the Google account that you signed in with.'
+            : 'Could not delete the data: ${e.message ?? e.code}',
       );
     } catch (e) {
       debugPrint('Delete data failed: $e');
-      messenger.showSnackBar(
-        const SnackBar(content: Text('Could not delete the data. Connect to the internet and try again.')),
+      say(
+        dataGone
+            ? 'Your data is deleted, but not your sign-in. Try again.'
+            : 'Could not delete the data. Connect to the internet and try again.',
       );
     }
   }
@@ -270,7 +280,6 @@ class _ProfilePageState extends State<ProfilePage> {
       );
       if (ok != true || !mounted) return;
     }
-    final messenger = ScaffoldMessenger.of(context);
     try {
       await withSpinner(context, 'Signing out…', () async {
         await clearForSignOut();
@@ -279,7 +288,7 @@ class _ProfilePageState extends State<ProfilePage> {
       });
     } catch (e) {
       debugPrint('Sign-out failed: $e');
-      messenger.showSnackBar(const SnackBar(content: Text('Could not sign out. Try again.')));
+      say('Could not sign out. Try again.');
     }
   }
 
@@ -309,12 +318,15 @@ class _ProfilePageState extends State<ProfilePage> {
     } finally {
       if (mounted) setState(() => _busy = null);
     }
-    if (error != null && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
+    if (error != null && mounted) say(error);
   }
+
+  int _newest = 0; // a slow older load must not undo a newer change
 
   /// Shows no spinner: the menu works at once, and only new invites or shared profiles can appear later.
   Future<void> _load() async {
     if (isLocal) return; // no profiles or invites without an account
+    final load = ++_newest;
     final (List<Profile>, List<Invite>, List<Invite>, Map<String, String>) r;
     try {
       r = (await profiles(), await invitesToMe(), await invitesSent(), await sharedWith());
@@ -322,14 +334,21 @@ class _ProfilePageState extends State<ProfilePage> {
       loadFailed(e);
       return;
     }
-    if (!mounted) return;
-    if (!r.$1.any((p) => p.id == profileId)) selectProfile(me); // the owner stopped sharing it
+    if (!mounted || load != _newest) return;
+    if (!r.$1.any((p) => p.id == profileId)) leaveProfile();
     setState(() {
       _profiles = r.$1;
       _invites = r.$2;
       _sent = r.$3;
       _people = r.$4;
     });
+  }
+
+  /// Shows a change at once, then loads the menu again.
+  void _show(VoidCallback change) {
+    if (!mounted) return;
+    setState(change);
+    _load();
   }
 
   Future<void> _sendInvites() async {
@@ -339,7 +358,14 @@ class _ProfilePageState extends State<ProfilePage> {
     );
     if (emails == null) return;
     await sendInvites(emails);
-    _load();
+    _show(() => _sent = [..._sent, for (final e in emails) (from: me, fromName: myName, fromEmail: myEmail, to: e)]);
+    final one = emails.length == 1, online = await isOnline();
+    if (!mounted) return;
+    say(
+      online
+          ? (one ? 'Invite sent.' : '${emails.length} invites sent.')
+          : '${one ? 'The invite goes' : 'The invites go'} out when the phone is online.',
+    );
   }
 
   Future<void> _reload() async {
@@ -360,11 +386,7 @@ class _ProfilePageState extends State<ProfilePage> {
   Future<void> _accept(Invite i) async {
     final joined = await withSpinner(context, 'Joining…', () => acceptInvite(i));
     if (joined != true && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(joined == null ? 'No answer yet. You join when the phone is online.' : 'Could not accept.'),
-        ),
-      );
+      say(joined == null ? 'No answer yet. You join when the phone is online.' : 'Could not accept.');
     }
     _load();
   }
@@ -382,7 +404,7 @@ class _ProfilePageState extends State<ProfilePage> {
     );
     if (ok != true) return;
     await removeAccess(uid);
-    _load();
+    _show(() => _people = {..._people}..remove(uid));
   }
 
   @override
@@ -401,7 +423,10 @@ class _ProfilePageState extends State<ProfilePage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Profile')),
       body: RefreshIndicator(
-        onRefresh: _load,
+        onRefresh: () {
+          askServerAgain();
+          return _load();
+        },
         child: ListView(
           children: [
             if (isLocal)
@@ -450,7 +475,7 @@ class _ProfilePageState extends State<ProfilePage> {
                     TextButton(
                       onPressed: () async {
                         await deleteInvite(i);
-                        _load();
+                        _show(() => _invites = [..._invites]..remove(i));
                       },
                       child: const Text('Decline'),
                     ),
@@ -465,17 +490,19 @@ class _ProfilePageState extends State<ProfilePage> {
                   null when profileId == me => _avatar((
                     id: me,
                     name: FirebaseAuth.instance.currentUser?.displayName ?? '?',
+                    email: null,
                   )),
                   null => const Icon(Icons.account_circle_outlined),
                 },
                 title: Text(_profileName(profileId)),
-                subtitle: _profiles.length > 1 ? const Text('Tap to switch profile') : null,
+                subtitle: _ownerEmail(profileId) ?? (_profiles.length > 1 ? const Text('Tap to switch profile') : null),
                 trailing: const Icon(Icons.unfold_more),
                 onTap: _pickProfile,
               ),
             ],
             title('Settings'),
             entry(Icons.category_outlined, 'Manage categories', const CategoriesPage()),
+            entry(Icons.label_outline, 'Remembered names', const NamesPage()),
             entry(Icons.savings_outlined, 'Budgets and income', const BudgetSettingsPage()),
             entry(Icons.notifications_active_outlined, 'Notification listening', const ListenAppsPage()),
             title('Purchase data'),
@@ -517,7 +544,7 @@ class _ProfilePageState extends State<ProfilePage> {
                     tooltip: 'Take back the invite',
                     onPressed: () async {
                       await deleteInvite(i);
-                      _load();
+                      _show(() => _sent = [..._sent]..remove(i));
                     },
                   ),
                 ),
@@ -598,7 +625,7 @@ class BudgetSettingsPage extends StatefulWidget {
 class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
   List<Category> _categories = [];
   List<Income> _incomes = [];
-  bool _loaded = false;
+  bool _loaded = false, _failed = false;
 
   @override
   void initState() {
@@ -606,17 +633,26 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
     _load();
   }
 
+  int _newest = 0; // a slow older load must not undo a newer change
+
+  void _retry() {
+    setState(() => _failed = false);
+    _load();
+  }
+
   Future<void> _load() async {
+    final load = ++_newest;
     final List<Category> c;
     final List<Income> i;
     try {
       (c, i) = (await categories(), await incomes());
+      await monthBudgets(); // setDefaultBudget() reads them from the phone's copy
     } catch (e) {
       if (loadFailed(e) && mounted) return _load();
-      if (mounted) setState(() => _loaded = true); // ends the spinner
+      if (mounted) setState(() => _failed = true);
       return;
     }
-    if (!mounted) return;
+    if (!mounted || load != _newest) return;
     setState(() {
       _loaded = true;
       _categories = c;
@@ -631,7 +667,7 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
     final r = await askIncome(context, 'Monthly income');
     if (r == null) return;
     await saveIncome(month: null, cents: r.cents, note: r.note);
-    _load();
+    afterSave(_load);
   }
 
   Future<void> _editBudget(Category c) async {
@@ -642,16 +678,12 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
       current == null ? '' : (current / 100).toStringAsFixed(2),
       prefix: r'$ ',
       hint: 'Leave empty for no budget',
+      valid: (s) => s.trim().isEmpty || typedCents(s) != null,
     );
     if (text == null) return;
-    final value = double.tryParse(text.replaceAll(RegExp(r'[$,\s]'), ''));
-    if (!mounted) return;
-    await withSpinner(
-      context,
-      'Saving…',
-      () => setDefaultBudget(c.id, value == null || value <= 0 ? null : (value * 100).round()),
-    );
-    _load();
+    final cents = typedCents(text);
+    await setDefaultBudget(c.id, cents == 0 ? null : cents);
+    afterSave(_load);
   }
 
   @override
@@ -663,7 +695,7 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
     final heading = TextStyle(color: colors.primary);
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Budgets and income'),
+        title: const FittedBox(fit: BoxFit.scaleDown, child: Text('Budgets and income')),
         actions: const [
           InfoButton(
             'A month uses these category budgets when it does not have its own budget. '
@@ -672,7 +704,7 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
         ],
       ),
       body: !_loaded
-          ? const Center(child: CircularProgressIndicator())
+          ? Loading(failed: _failed, retry: _retry)
           : ListView(
               children: [
                 ListTile(
@@ -701,7 +733,7 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
                     onPressed: _addIncome,
                   ),
                 ),
-                for (final i in _incomes) incomeTile(context, i, _load),
+                for (final i in _incomes) incomeTile(context, i, () => afterSave(_load)),
                 if (_incomes.isEmpty) const ListTile(title: Text('None. Tap + to add one.')),
                 const Divider(),
                 ListTile(title: Text('Category budgets', style: heading)),
@@ -727,11 +759,16 @@ class CategoriesPage extends StatefulWidget {
 
 class _CategoriesPageState extends State<CategoriesPage> {
   List<Category> _categories = [];
-  bool _loaded = false;
+  bool _loaded = false, _failed = false;
 
   @override
   void initState() {
     super.initState();
+    _load();
+  }
+
+  void _retry() {
+    setState(() => _failed = false);
     _load();
   }
 
@@ -741,7 +778,7 @@ class _CategoriesPageState extends State<CategoriesPage> {
       c = await categories();
     } catch (e) {
       if (loadFailed(e) && mounted) return _load();
-      if (mounted) setState(() => _loaded = true); // ends the spinner
+      if (mounted) setState(() => _failed = true);
       return;
     }
     if (!mounted) return;
@@ -759,13 +796,12 @@ class _CategoriesPageState extends State<CategoriesPage> {
 
   /// Takes [c] off the list at once and moves its purchases to [replacement]. Puts it back if the server does not answer.
   Future<void> _remove(Category c, int? replacement, String action) async {
-    final messenger = ScaffoldMessenger.of(context); // the message must also show after the page closes
     _show(_categories.where((x) => x.id != c.id));
     try {
       await deleteCategory(c.id, replacement);
     } catch (_) {
       _show([..._categories, c]);
-      messenger.showSnackBar(SnackBar(content: Text('Connect to the internet to $action.')));
+      say('Connect to the internet to $action.');
     }
   }
 
@@ -774,7 +810,7 @@ class _CategoriesPageState extends State<CategoriesPage> {
     final name = (await askText(context, title, ''))?.trim();
     if (name == null || name.isEmpty) return null;
     if (_categories.any((c) => c.name.toLowerCase() == name.toLowerCase())) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$name already exists.')));
+      if (mounted) say('$name already exists.');
       return null;
     }
     return name;
@@ -821,7 +857,7 @@ class _CategoriesPageState extends State<CategoriesPage> {
     try {
       count = await withSpinner(context, 'Counting purchases…', () => serverPurchaseCount(c.id));
     } catch (_) {
-      return _say('Connect to the internet to delete a category.');
+      return say('Connect to the internet to delete a category.');
     }
     if (!mounted) return;
     // The dialog returns the replacement category: (id: null) means uncategorized, a null record means cancel.
@@ -870,10 +906,6 @@ class _CategoriesPageState extends State<CategoriesPage> {
     await _remove(c, choice.id, 'delete a category');
   }
 
-  void _say(String text) {
-    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -884,7 +916,7 @@ class _CategoriesPageState extends State<CategoriesPage> {
         child: const Icon(Icons.add),
       ),
       body: !_loaded
-          ? const Center(child: CircularProgressIndicator())
+          ? Loading(failed: _failed, retry: _retry)
           : ListView(
               padding: const EdgeInsets.only(bottom: 88),
               children: [
@@ -987,44 +1019,46 @@ class _SharePageState extends State<SharePage> {
           IconButton(icon: const Icon(Icons.send), tooltip: 'Send', onPressed: canSend ? _send : null),
         ],
       ),
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-            child: InputDecorator(
-              decoration: InputDecoration(labelText: 'To', errorText: _error),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final e in _emails)
-                    InputChip(
-                      avatar: CircleAvatar(child: Text(e[0].toUpperCase())),
-                      label: Text(e),
-                      onDeleted: () => setState(() => _emails.remove(e)),
+      body: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+              child: InputDecorator(
+                decoration: InputDecoration(labelText: 'To', errorText: _error),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final e in _emails)
+                      InputChip(
+                        avatar: CircleAvatar(child: Text(e[0].toUpperCase())),
+                        label: Text(e),
+                        onDeleted: () => setState(() => _emails.remove(e)),
+                      ),
+                    TextField(
+                      controller: _field,
+                      autofocus: true,
+                      autocorrect: false, // the normal keyboard, with the comma, but no changes to emails
+                      enableSuggestions: false,
+                      decoration: const InputDecoration.collapsed(hintText: 'Add Google emails'),
+                      onChanged: (text) {
+                        if (_error != null) setState(() => _error = null);
+                        // A comma ends an email.
+                        if (text.endsWith(',')) {
+                          _field.text = text.substring(0, text.length - 1);
+                          _add();
+                        }
+                      },
+                      onSubmitted: (_) => _add(),
                     ),
-                  TextField(
-                    controller: _field,
-                    autofocus: true,
-                    autocorrect: false, // the normal keyboard, with the comma, but no changes to emails
-                    enableSuggestions: false,
-                    decoration: const InputDecoration.collapsed(hintText: 'Add Google emails'),
-                    onChanged: (text) {
-                      if (_error != null) setState(() => _error = null);
-                      // A comma ends an email.
-                      if (text.endsWith(',')) {
-                        _field.text = text.substring(0, text.length - 1);
-                        _add();
-                      }
-                    },
-                    onSubmitted: (_) => _add(),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

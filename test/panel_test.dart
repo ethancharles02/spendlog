@@ -1,8 +1,9 @@
+import 'package:spendlog/main.dart' show pushPage, say;
 import 'package:spendlog/profile_page.dart' show openPanel;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-// The test screen is 800 wide, so the panel is 720 wide and a third of it is 240.
+// The test screen is 800 wide, so the panel has its largest width, 400, and a third of it is 133.
 void main() {
   Future<void> open(WidgetTester tester) async {
     await tester.pumpWidget(
@@ -38,9 +39,9 @@ void main() {
 
   testWidgets('a slow release closes past a third of the width', (tester) async {
     await open(tester);
-    await drag(tester, 200, 0);
+    await drag(tester, 100, 0);
     expect(find.text('panel'), findsOneWidget);
-    await drag(tester, 300, 0);
+    await drag(tester, 200, 0);
     expect(find.text('panel'), findsNothing);
   });
 
@@ -49,7 +50,7 @@ void main() {
     await drag(tester, 0, 60); // short and quick to the right
     expect(find.text('panel'), findsNothing);
     await open(tester);
-    await drag(tester, 400, -60); // past the third, then thrown back
+    await drag(tester, 250, -60); // past the third, then thrown back
     expect(find.text('panel'), findsOneWidget);
   });
 
@@ -67,5 +68,28 @@ void main() {
     await tester.pump(const Duration(milliseconds: 16));
     // At least the speed of the finger, not slower as with an easing curve.
     expect(tester.getCenter(find.text('panel')).dx - x, greaterThanOrEqualTo(28));
+  });
+
+  testWidgets('A message shows only on the front page', (t) async {
+    await t.pumpWidget(const MaterialApp(home: Scaffold(body: Text('Home'))));
+    pushPage(t.element(find.text('Home')), const Scaffold(body: Text('Page')));
+    await t.pumpAndSettle();
+    openPanel(t.element(find.text('Page')), const Scaffold(body: Text('Panel')));
+    await t.pumpAndSettle();
+    Finder messageOn(String page) => find.descendant(
+      of: find.ancestor(of: find.text(page), matching: find.byType(Scaffold)),
+      matching: find.text('Hi'),
+    );
+
+    say('Hi');
+    await t.pumpAndSettle();
+    expect(find.text('Hi', skipOffstage: false), findsOneWidget);
+    expect(messageOn('Panel'), findsOneWidget);
+
+    Navigator.pop(t.element(find.text('Panel')));
+    say('Hi'); // the panel closes at this moment, so the page gets it
+    await t.pumpAndSettle();
+    expect(find.text('Hi', skipOffstage: false), findsOneWidget);
+    expect(messageOn('Page'), findsOneWidget);
   });
 }

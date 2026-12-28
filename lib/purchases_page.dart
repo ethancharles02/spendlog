@@ -1,10 +1,11 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show AccountButton, platform, shownTab;
+import 'main.dart' show AccountButton, onLayer, platform, say, shownTab;
 import 'month_bar.dart';
 import 'receipt.dart';
 import 'spinner.dart';
@@ -46,7 +47,7 @@ class PurchasesPage extends StatefulWidget {
 class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
   late final AppLifecycleListener _lifecycle;
   List<Purchase> _purchases = [];
-  bool _loaded = false;
+  bool _loaded = false, _failed = false;
   String _profile = profileId; // the profile of the shown data
   Map<String, Vendor> _vendors = {};
   List<Category> _categories = [];
@@ -62,7 +63,9 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
   }
 
   void _loadIfShown() {
-    if (widget.only != null || shownTab.value == 0) _load();
+    if (widget.only == null && shownTab.value != 0) return;
+    // A change on another page or tab shows at once.
+    _loaded && _profile == profileId ? afterSave(_load) : _load();
   }
 
   @override
@@ -97,17 +100,23 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
     final Map<(int, int), int> b;
     try {
       await importNotifications();
-      updateNotice();
+      updateNotice().catchError((Object e) => debugPrint('Notice not updated: $e'));
       final read = widget.only?.load ?? () => purchases(month, periodEnd(month, false));
       (p, v, c, b) = (await read(), await vendors(), await categories(), await monthBudgets());
     } catch (e) {
-      if (loadFailed(e) && mounted) _load();
+      if (!mounted) return;
+      if (loadFailed(e)) {
+        _load();
+      } else {
+        setState(() => _failed = true);
+      }
       return;
     }
     if (!mounted || load != _newest) return;
     setState(() {
       _purchases = p;
       _loaded = true;
+      _failed = false;
       _vendors = v;
       _categories = c;
       _monthBudgets = b;
@@ -116,8 +125,28 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
 
   Future<void> _edit(Purchase? p) async {
     if (p != null && !p.seen) markSeen(p.id);
-    await openPurchaseForm(context, purchase: p);
-    _load();
+    final time = await openPurchaseForm(context, purchase: p);
+    // Before the first load ends, the phone's copy can miss purchases, so do not show it as the full list.
+    _loaded ? afterSave(_load) : _load();
+    if (time == null || !mounted || widget.only != null) return;
+    final month = DateTime(time.year, time.month);
+    if (month == _month) return;
+    say(
+      'Saved in ${formatMonth(month)}.',
+      action: SnackBarAction(
+        label: 'Show',
+        onPressed: () {
+          if (!mounted) return;
+          setState(() {
+            _month = month;
+            _purchases = [];
+            _loaded = false;
+            selected.clear(); // Delete must not remove a purchase that is not on the screen
+          });
+          _load();
+        },
+      ),
+    );
   }
 
   List<int> _shownIds = [];
@@ -151,7 +180,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
       ];
       selected.clear();
     });
-    _load();
+    afterSave(_load);
   }
 
   Future<void> _moveSelected() async {
@@ -159,14 +188,13 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
       for (final p in _purchases)
         if (selected.contains(p.id)) p,
     ];
-    final messenger = ScaffoldMessenger.of(context);
     final others = [
       for (final p in await withSpinner(context, 'Loading profiles…', profiles))
         if (p.id != profileId) p,
     ];
     if (!mounted) return;
     if (others.isEmpty) {
-      messenger.showSnackBar(const SnackBar(content: Text('There are no other profiles.')));
+      say('There are no other profiles.');
       return;
     }
     final n = moving.length;
@@ -178,8 +206,14 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
           for (final p in others)
             SimpleDialogOption(
               onPressed: () => Navigator.pop(context, p.id),
-              child: Text(
-                p.id == me ? 'Your profile' : (p.name.trim().isEmpty ? 'Shared profile' : "${p.name}'s profile"),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    p.id == me ? 'Your profile' : (p.name.trim().isEmpty ? 'Shared profile' : "${p.name}'s profile"),
+                  ),
+                  if (p.id != me && p.email != null) Text(p.email!, style: Theme.of(context).textTheme.bodySmall),
+                ],
               ),
             ),
         ],
@@ -190,7 +224,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
       await withSpinner(context, 'Moving…', () => movePurchases(moving, to));
     } catch (e) {
       debugPrint('Move failed: $e');
-      messenger.showSnackBar(const SnackBar(content: Text('Could not move the purchases. Try again.')));
+      say('Could not move the purchases. Try again.');
       return;
     }
     _dropSelected();
@@ -252,22 +286,16 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
         appBar: selected.isNotEmpty
             ? selectBar
             : AppBar(
+                titleSpacing: only == null ? 4 : null,
                 title: only == null ? bar.title : Text(only.title),
                 actions: [
                   if (only == null) ...bar.actions,
-                  IconButton(
-                    tooltip: _descending ? 'Descending' : 'Ascending',
-                    icon: Icon(_descending ? Icons.arrow_downward : Icons.arrow_upward),
-                    onPressed: () => setState(() => _descending = !_descending),
-                  ),
-                  PopupMenuButton<PurchaseSort>(
-                    tooltip: 'Sort',
-                    icon: const Icon(Icons.sort),
-                    onSelected: (s) => setState(() => _sort = s),
-                    itemBuilder: (_) => [
-                      for (final s in PurchaseSort.values)
-                        CheckedPopupMenuItem(value: s, checked: s == _sort, child: Text(s.label)),
-                    ],
+                  sortMenu(
+                    _sort,
+                    {for (final s in PurchaseSort.values) s: s.label},
+                    descending: _descending,
+                    onSort: (s) => setState(() => _sort = s),
+                    onDirection: (down) => setState(() => _descending = down),
                   ),
                   if (only == null) const AccountButton(),
                 ],
@@ -292,7 +320,13 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
                                 if (!_loaded)
-                                  const CircularProgressIndicator()
+                                  Loading(
+                                    failed: _failed,
+                                    retry: () {
+                                      setState(() => _failed = false);
+                                      _load();
+                                    },
+                                  )
                                 else
                                   Icon(
                                     Icons.receipt_long_outlined,
@@ -302,7 +336,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                                 const SizedBox(height: 16),
                                 Text(
                                   !_loaded
-                                      ? 'Loading purchases…'
+                                      ? (_failed ? 'Could not load the purchases.' : 'Loading purchases…')
                                       : only != null
                                       ? 'No purchases left.'
                                       : 'No purchases in ${formatMonth(_month)}.',
@@ -318,6 +352,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                         ListView.separated(
                           key: selectionListKey,
                           controller: selectionScroll,
+                          physics: const AlwaysScrollableScrollPhysics(), // a short list can also refresh
                           padding: const EdgeInsets.only(bottom: 88),
                           itemCount: shown.length,
                           separatorBuilder: (_, _) => const Divider(height: 1),
@@ -367,42 +402,60 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
                                 ),
-                                trailing: Column(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  crossAxisAlignment: CrossAxisAlignment.end,
-                                  children: [
-                                    Text(
-                                      dollars(p.cents),
-                                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                                        color: over
-                                            ? colors.error
-                                            : p.cents < 0
-                                            ? colors.tertiary
-                                            : null,
+                                trailing: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          // Not by color only, for people who do not see the red.
+                                          if (over)
+                                            Padding(
+                                              padding: const EdgeInsets.only(right: 4),
+                                              child: Icon(
+                                                Icons.warning_amber,
+                                                size: 16,
+                                                color: colors.error,
+                                                semanticLabel: 'Over budget',
+                                              ),
+                                            ),
+                                          Text(
+                                            dollars(p.cents),
+                                            style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                                              color: over
+                                                  ? colors.error
+                                                  : p.cents < 0
+                                                  ? colors.tertiary
+                                                  : null,
+                                            ),
+                                          ),
+                                        ],
                                       ),
-                                    ),
-                                    if (budget != null)
-                                      Padding(
-                                        padding: const EdgeInsets.symmetric(vertical: 4),
-                                        child: SizedBox(
-                                          width: 64,
-                                          child: LinearProgressIndicator(
-                                            value: budget <= 0 ? 1 : (spent[p.categoryId]! / budget).clamp(0, 1),
-                                            minHeight: 4,
-                                            borderRadius: BorderRadius.circular(2),
-                                            color: over ? colors.error : null,
-                                            semanticsLabel: 'Budget used',
+                                      if (budget != null)
+                                        Padding(
+                                          padding: const EdgeInsets.symmetric(vertical: 4),
+                                          child: SizedBox(
+                                            width: 64,
+                                            child: LinearProgressIndicator(
+                                              value: budget <= 0 ? 1 : (spent[p.categoryId]! / budget).clamp(0, 1),
+                                              minHeight: 4,
+                                              borderRadius: BorderRadius.circular(2),
+                                              color: over ? colors.error : null,
+                                              semanticsLabel: 'Budget used',
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                    if (p.resolved)
-                                      Icon(
-                                        Icons.check_circle,
-                                        size: 18,
-                                        color: colors.primary,
-                                        semanticLabel: 'Resolved',
-                                      ),
-                                  ],
+                                      if (p.resolved)
+                                        Icon(
+                                          Icons.check_circle,
+                                          size: 18,
+                                          color: colors.primary,
+                                          semanticLabel: 'Resolved',
+                                        ),
+                                    ],
+                                  ),
                                 ),
                                 onTap: () => selected.isNotEmpty ? toggle(p.id) : _edit(p),
                               ),
@@ -420,13 +473,16 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
 }
 
 /// Adds a purchase (when [purchase] is null, optionally pre-filled from [draft]) or edits one.
-/// Opens the purchase form as a large dialog in the middle of the screen.
-Future<void> openPurchaseForm(BuildContext context, {Purchase? purchase, BankLine? draft}) => showDialog(
-  context: context,
-  builder: (_) => Dialog(
-    insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 32),
-    clipBehavior: Clip.antiAlias,
-    child: PurchaseForm(purchase: purchase, draft: draft),
+/// Opens the purchase form as a large dialog in the middle of the screen. Returns the date of a saved purchase.
+Future<DateTime?> openPurchaseForm(BuildContext context, {Purchase? purchase, BankLine? draft}) => onLayer(
+  PurchaseForm(purchase: purchase, draft: draft),
+  (page) => showDialog(
+    context: context,
+    builder: (_) => Dialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 32),
+      clipBehavior: Clip.antiAlias,
+      child: page,
+    ),
   ),
 );
 
@@ -456,6 +512,33 @@ class _PurchaseFormState extends State<PurchaseForm> {
   List<Category> _categories = lastCategories;
   bool _loaded = false;
 
+  /// What the user entered, to see if closing the form loses something. A name that the app filled in does not count.
+  List<Object?> get _typed => [
+    _amount.text,
+    _vendor.text,
+    if (_nameEdited) _displayName.text,
+    _note.text,
+    _time,
+    _picked,
+    _resolved,
+  ];
+  late final List<Object?> _unchanged;
+
+  Future<void> _close() async {
+    if (listEquals(_typed, _unchanged)) return Navigator.pop(context);
+    final discard = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Discard your changes?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Keep editing')),
+          TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Discard')),
+        ],
+      ),
+    );
+    if (discard == true && mounted) Navigator.pop(context);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -464,6 +547,7 @@ class _PurchaseFormState extends State<PurchaseForm> {
     });
     _displayName.text = _nameSuggestion() ?? '';
     _displayName.addListener(() => setState(() {}));
+    _unchanged = _typed;
     _loadLookups();
   }
 
@@ -512,7 +596,7 @@ class _PurchaseFormState extends State<PurchaseForm> {
     try {
       raw = await withSpinner(context, 'Scanning…', () => platform.invokeMethod<List>('scanReceipt'));
     } on PlatformException catch (e) {
-      if (mounted) _tell('Could not scan the receipt: ${e.message}');
+      if (mounted) say('Could not scan the receipt: ${e.message}');
       return;
     }
     if (raw == null || !mounted) return;
@@ -528,12 +612,11 @@ class _PurchaseFormState extends State<PurchaseForm> {
       _vendor.text = s; // the vendor listener fills in the name
     }
     final missing = [if (r.cents == null) 'total', if (r.store == null) 'store', if (r.date == null) 'date'];
-    if (missing.isNotEmpty) _tell('Could not find the ${missing.join(', ')} on the receipt.');
+    if (missing.isNotEmpty) say('Could not find the ${missing.join(', ')} on the receipt.');
   }
 
-  void _tell(String text) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
-
   Future<void> _newCategory() async {
+    FocusManager.instance.primaryFocus?.unfocus(); // or the keyboard comes back after the dialog
     final name = await askText(context, 'New category', '');
     if (name == null || name.isEmpty) return;
     final existing = _categories.where((x) => x.name.toLowerCase() == name.toLowerCase()).firstOrNull;
@@ -545,8 +628,16 @@ class _PurchaseFormState extends State<PurchaseForm> {
     });
   }
 
+  bool _saved = false;
+
   Future<void> _save() async {
-    if (!_form.currentState!.validate()) return;
+    if (_saved) return; // a double tap must not save twice
+    final wrong = _form.currentState!.validateGranularly();
+    if (wrong.isNotEmpty) {
+      await Scrollable.ensureVisible(wrong.first.context); // the field can be scrolled away
+      return;
+    }
+    _saved = true;
     final name = _displayName.text.trim(), vendor = _vendor.text.trim(), note = _note.text.trim();
     await savePurchase(
       id: widget.purchase?.id,
@@ -558,7 +649,7 @@ class _PurchaseFormState extends State<PurchaseForm> {
       note: note.isEmpty ? null : note,
       resolved: _resolved,
     );
-    if (mounted) Navigator.pop(context);
+    if (mounted) Navigator.pop(context, _time);
   }
 
   Future<void> _delete() async {
@@ -580,121 +671,150 @@ class _PurchaseFormState extends State<PurchaseForm> {
   @override
   Widget build(BuildContext context) {
     final selected = _picked ?? _suggested;
-    return Scaffold(
-      appBar: AppBar(
-        leading: const CloseButton(),
-        title: Text(widget.purchase == null ? 'Add purchase' : 'Edit purchase'),
-        actions: [
-          if (widget.draft == null)
-            IconButton(tooltip: 'Scan receipt', icon: const Icon(Icons.document_scanner_outlined), onPressed: _scan),
-          if (widget.purchase != null)
-            IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete_outline), onPressed: _delete),
-        ],
-      ),
-      body: Form(
-        key: _form,
-        child: ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            TextFormField(
-              controller: _amount,
-              decoration: const InputDecoration(labelText: 'Amount', prefixText: r'$ '),
-              keyboardType: const TextInputType.numberWithOptions(signed: true, decimal: true),
-              autofocus: widget.purchase == null && widget.draft == null,
-              validator: (s) {
-                final v = double.tryParse(s?.replaceAll(RegExp(r'[$,\s]'), '') ?? '');
-                return v == null || v == 0 ? 'Enter an amount' : null;
-              },
+    // Back, the close button and a tap beside the form all come here.
+    return PopScope<Object?>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _close();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: const CloseButton(),
+          title: Text(widget.purchase == null ? 'Add purchase' : 'Edit purchase'),
+          actions: [
+            if (widget.draft == null)
+              IconButton(tooltip: 'Scan receipt', icon: const Icon(Icons.document_scanner_outlined), onPressed: _scan),
+            if (widget.purchase != null)
+              IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete_outline), onPressed: _delete),
+            // In the bar, so that it stays in view above the keyboard.
+            IconButton.filled(
+              tooltip: 'Save',
+              icon: Icon(Icons.check, color: Theme.of(context).colorScheme.onPrimary), // else the bar's icon color
+              onPressed: _save,
             ),
-            RawAutocomplete<String>(
-              textEditingController: _displayName,
-              focusNode: _nameFocus,
-              optionsBuilder: (value) => nameOptions(value.text, _usedNames),
-              onSelected: (_) => _nameEdited = true,
-              fieldViewBuilder: (context, controller, focusNode, _) => TextFormField(
-                controller: controller,
-                focusNode: focusNode,
-                decoration: const InputDecoration(labelText: 'Name'),
-                textCapitalization: TextCapitalization.words,
-                onChanged: (_) => _nameEdited = true,
-                validator: (s) => s == null || s.trim().isEmpty ? 'Enter a name' : null,
-              ),
-              optionsViewBuilder: (context, onSelected, options) => Align(
-                alignment: Alignment.topLeft,
-                child: Material(
-                  elevation: 4,
-                  color: Theme.of(context).colorScheme.surfaceContainerHigh,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxHeight: 240, maxWidth: MediaQuery.sizeOf(context).width - 32),
-                    child: ListView(
-                      padding: EdgeInsets.zero,
-                      shrinkWrap: true,
-                      children: [for (final n in options) ListTile(title: Text(n), onTap: () => onSelected(n))],
+            const SizedBox(width: 8),
+          ],
+        ),
+        body: Form(
+          key: _form,
+          // Not a ListView: that drops fields that are scrolled away, and Save would not check them.
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextFormField(
+                  controller: _amount,
+                  decoration: const InputDecoration(labelText: 'Amount', prefixText: r'$ '),
+                  keyboardType: const TextInputType.numberWithOptions(signed: true, decimal: true),
+                  autofocus: widget.purchase == null && widget.draft == null,
+                  validator: (s) {
+                    final v = double.tryParse(s?.replaceAll(RegExp(r'[$,\s]'), '') ?? '');
+                    return v == null || !v.isFinite || (v * 100).round() == 0 ? 'Enter an amount' : null;
+                  },
+                ),
+                RawAutocomplete<String>(
+                  textEditingController: _displayName,
+                  focusNode: _nameFocus,
+                  optionsBuilder: (value) => nameOptions(value.text, _usedNames),
+                  onSelected: (_) => _nameEdited = true,
+                  fieldViewBuilder: (context, controller, focusNode, _) => TextFormField(
+                    controller: controller,
+                    focusNode: focusNode,
+                    decoration: const InputDecoration(labelText: 'Name'),
+                    textCapitalization: TextCapitalization.words,
+                    onChanged: (_) => _nameEdited = true,
+                    validator: (s) => s == null || s.trim().isEmpty ? 'Enter a name' : null,
+                  ),
+                  optionsViewBuilder: (context, onSelected, options) => Align(
+                    alignment: Alignment.topLeft,
+                    child: Material(
+                      elevation: 4,
+                      color: Theme.of(context).colorScheme.surfaceContainerHigh,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxHeight: 240, maxWidth: MediaQuery.sizeOf(context).width - 32),
+                        child: ListView(
+                          padding: EdgeInsets.zero,
+                          shrinkWrap: true,
+                          children: [for (final n in options) ListTile(title: Text(n), onTap: () => onSelected(n))],
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ),
-            TextFormField(
-              controller: _vendor,
-              decoration: const InputDecoration(labelText: 'Vendor (optional)'),
-            ),
-            InkWell(
-              onTap: () async {
-                final d = await showDatePicker(
-                  context: context,
-                  initialDate: _time,
-                  firstDate: DateTime(2000),
-                  lastDate: DateTime.now(),
-                );
-                if (d != null) setState(() => _time = DateTime(d.year, d.month, d.day, _time.hour, _time.minute));
-              },
-              child: InputDecorator(
-                decoration: const InputDecoration(labelText: 'Date', suffixIcon: Icon(Icons.calendar_today)),
-                child: Text(formatDate(_time)),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Text('Category', style: Theme.of(context).textTheme.titleSmall),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                if (_categories.isEmpty && !_loaded) const SmallSpinner(),
-                for (final c in _categories)
-                  ChoiceChip(
-                    label: Text(c.name),
-                    selected: c.id == selected,
-                    onSelected: (_) => setState(() => _picked = c.id),
+                TextFormField(
+                  controller: _vendor,
+                  decoration: const InputDecoration(labelText: 'Vendor (optional)'),
+                ),
+                InkWell(
+                  onTap: () async {
+                    FocusManager.instance.primaryFocus?.unfocus(); // or the keyboard comes back after the dialog
+                    final d = await showDatePicker(
+                      context: context,
+                      initialDate: _time,
+                      firstDate: DateTime(2000),
+                      lastDate: DateTime.now(),
+                    );
+                    if (d != null) setState(() => _time = DateTime(d.year, d.month, d.day, _time.hour, _time.minute));
+                  },
+                  child: InputDecorator(
+                    decoration: const InputDecoration(labelText: 'Date', suffixIcon: Icon(Icons.calendar_today)),
+                    child: Text(formatDate(_time)),
                   ),
-                ActionChip(avatar: const Icon(Icons.add, size: 18), label: const Text('New'), onPressed: _newCategory),
+                ),
+                const SizedBox(height: 16),
+                Text('Category', style: Theme.of(context).textTheme.titleSmall),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (_categories.isEmpty && !_loaded) const SmallSpinner(),
+                    for (final c in _categories)
+                      ChoiceChip(
+                        label: Text(c.name),
+                        selected: c.id == selected,
+                        onSelected: (_) => setState(() => _picked = c.id),
+                      ),
+                    ActionChip(
+                      avatar: const Icon(Icons.add, size: 18),
+                      label: const Text('New'),
+                      onPressed: _newCategory,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                TextFormField(
+                  controller: _note,
+                  decoration: const InputDecoration(labelText: 'Note (optional)', border: OutlineInputBorder()),
+                  textCapitalization: TextCapitalization.sentences,
+                  minLines: 2,
+                  maxLines: 5,
+                ),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Resolved'),
+                  value: _resolved,
+                  onChanged: (v) => setState(() => _resolved = v!),
+                ),
               ],
             ),
-            const SizedBox(height: 16),
-            TextFormField(
-              controller: _note,
-              decoration: const InputDecoration(labelText: 'Note (optional)', border: OutlineInputBorder()),
-              textCapitalization: TextCapitalization.sentences,
-              minLines: 2,
-              maxLines: 5,
-            ),
-            CheckboxListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Resolved'),
-              value: _resolved,
-              onChanged: (v) => setState(() => _resolved = v!),
-            ),
-            const SizedBox(height: 16),
-            FilledButton(onPressed: _save, child: const Text('Save')),
-          ],
+          ),
         ),
       ),
     );
   }
 }
 
-Future<String?> askText(BuildContext context, String title, String initial, {String? prefix, String? hint}) {
+/// OK works only while the text is [valid].
+Future<String?> askText(
+  BuildContext context,
+  String title,
+  String initial, {
+  String? prefix,
+  String? hint,
+  bool Function(String)? valid,
+}) {
   final c = TextEditingController(text: initial);
   return showDialog<String>(
     context: context,
@@ -705,11 +825,17 @@ Future<String?> askText(BuildContext context, String title, String initial, {Str
         autofocus: true,
         decoration: InputDecoration(prefixText: prefix, helperText: hint),
         keyboardType: prefix == null ? TextInputType.text : const TextInputType.numberWithOptions(decimal: true),
-        onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+        onSubmitted: (v) => valid?.call(v) ?? true ? Navigator.pop(ctx, v.trim()) : null,
       ),
       actions: [
         TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-        TextButton(onPressed: () => Navigator.pop(ctx, c.text.trim()), child: const Text('OK')),
+        ListenableBuilder(
+          listenable: c,
+          builder: (_, _) => TextButton(
+            onPressed: valid?.call(c.text) ?? true ? () => Navigator.pop(ctx, c.text.trim()) : null,
+            child: const Text('OK'),
+          ),
+        ),
       ],
     ),
   );

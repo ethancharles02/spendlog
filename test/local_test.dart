@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:spendlog/db.dart';
 import 'package:spendlog/logic.dart';
@@ -17,6 +18,25 @@ void main() {
   tearDown(() => dir.deleteSync(recursive: true));
 
   Future<int> categoryId(String name) async => (await categories()).firstWhere((c) => c.name == name).id;
+
+  test('a page that loads right after a phone-only change sees all of it', () async {
+    await startLocal();
+    for (var i = 0; i < 30; i++) {
+      await savePurchase(
+        cents: 100 + i,
+        vendor: 'Shop $i',
+        time: DateTime(2026, 11, 5),
+        categoryId: null,
+        displayName: 'Shop',
+        note: null,
+        resolved: false,
+      );
+    }
+    Future<List<Purchase>> november() => purchases(DateTime(2026, 11), DateTime(2026, 12));
+    await markResolved([for (final p in await november()) p.id]);
+    expect((await november()).where((p) => p.resolved).length, 30);
+    await settle();
+  });
 
   test('phone-only data stays after a restart', () async {
     await startLocal();
@@ -171,6 +191,27 @@ void main() {
     expect(File(localDataPath!).existsSync(), isFalse);
   });
 
+  test('a read right after a save has the change, also when the save is slow', () async {
+    useCloud(_LateCommits(), 'u1');
+    final id = await addCategory('Dining');
+    await setMonthBudget(id, 209912, 5000);
+    await setDefaultBudget(id, 20000);
+    late List<Category> shown;
+    await afterSave(() async => shown = await categories());
+    expect(shown.single.budgetCents, 20000);
+    expect(await monthBudgets(), isEmpty);
+    await saveIncome(month: null, cents: 300000, note: 'Pay');
+    final wait = Stopwatch()..start();
+    await afterSave(() async => expect((await incomes()).single.cents, 300000));
+    expect(wait.elapsedMilliseconds, lessThan(500)); // it must see the new entry, not give up on it
+  });
+
+  test('saving does not wait for the server', () async {
+    useCloud(_NeverCommits(), 'u1');
+    await saveIncome(month: null, cents: 100, note: '').timeout(const Duration(seconds: 1));
+    await setMonthBudget(1, 202612, 100).timeout(const Duration(seconds: 1));
+  });
+
   test('a change from another phone makes the open pages reload', () async {
     final cloud = FakeFirebaseFirestore();
     useCloud(cloud, 'u1');
@@ -250,4 +291,31 @@ void main() {
     await settle();
     expect((await vendors())[vendorKey('PAYPAL *GAME SHOP')]?.displayName, 'Game Shop');
   });
+}
+
+/// Applies a write some time after commit() is called, as the Android plugin can do.
+class _LateCommits extends FakeFirebaseFirestore {
+  @override
+  WriteBatch batch() => _LateBatch(super.batch());
+}
+
+/// Never answers a write, as while the phone is offline.
+class _NeverCommits extends FakeFirebaseFirestore {
+  @override
+  WriteBatch batch() => _LateBatch(super.batch(), const Duration(days: 1));
+}
+
+class _LateBatch implements WriteBatch {
+  _LateBatch(this._batch, [this._delay = const Duration(milliseconds: 60)]);
+  final WriteBatch _batch;
+  final Duration _delay;
+
+  @override
+  void delete(DocumentReference document) => _batch.delete(document);
+  @override
+  void set<T>(DocumentReference<T> document, T data, [SetOptions? options]) => _batch.set(document, data, options);
+  @override
+  void update<T>(DocumentReference<T> document, T data) => _batch.update(document, data);
+  @override
+  Future<void> commit() => Future.delayed(_delay, _batch.commit);
 }

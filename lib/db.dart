@@ -8,12 +8,11 @@ import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_inte
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/material.dart' show SnackBar, Text;
 import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import 'logic.dart';
-import 'main.dart' show messenger, platform;
+import 'main.dart' show closePages, platform, say;
 
 // Profiles live in Firestore: profiles/{owner uid}/{purchases, categories, vendors, monthBudgets, incomes}.
 // Without sign-in, an in-memory Firestore holds the profile 'local' and saves it to local_data.json on this phone.
@@ -27,6 +26,7 @@ bool get isLocal => _local;
 bool _local = false;
 
 /// The fake swaps the FieldValue code of the whole app, so the cloud must get the real one back.
+/// FieldValue keeps the code that its first use finds, so phone-only writes must never use FieldValue.
 FieldValueFactoryPlatform? _realFieldValues;
 
 const _profileCols = ['purchases', 'categories', 'vendors', 'monthBudgets', 'incomes'];
@@ -57,7 +57,8 @@ typedef Purchase = ({
 });
 typedef Category = ({int id, String name, int? budgetCents});
 
-typedef Profile = ({String id, String name});
+/// [email] is the owner's.
+typedef Profile = ({String id, String name, String? email});
 
 /// [fromEmail] is checked by the security rules, so the receiver can trust it. Old invites do not have it.
 typedef Invite = ({String from, String fromName, String? fromEmail, String to});
@@ -338,6 +339,8 @@ Future<void> setSkippedSignIn(bool skip) async {
 /// Opens [id] and remembers it, so the next start of the app opens it again.
 Future<void> selectProfile(String id) async {
   profileId = id;
+  lastVendors = {}; // they belong to the profile that was open
+  lastCategories = [];
   await _setPref('profile_$me', id);
 }
 
@@ -357,29 +360,101 @@ var _offlineUntil = DateTime(0);
 /// After that, reads use the phone's copy directly for one minute.
 Future<S> _read<S>(Future<S> Function([GetOptions? options]) get, {bool server = false}) async {
   if (server) return get(_server).timeout(const Duration(seconds: 10));
-  const cache = GetOptions(source: Source.cache);
+  await _applied;
+  if (Zone.current[#afterSave] case Completer(isCompleted: false)) return get(_cache);
   S result;
   if (DateTime.now().isBefore(_offlineUntil)) {
-    result = await get(cache);
+    result = await get(_cache);
   } else {
     try {
       // Online means slow at most, so wait longer: the copy can miss data. Some working networks look offline.
-      result = await get().timeout(Duration(seconds: await _online() ? 10 : 3));
+      result = await get().timeout(Duration(seconds: await isOnline() ? 10 : 3));
     } catch (e) {
       if (e is! TimeoutException && !(e is FirebaseException && e.code == 'unavailable')) rethrow;
       _offlineUntil = DateTime.now().add(const Duration(minutes: 1));
-      result = await get(cache);
+      result = await get(_cache);
     }
   }
   if (result is QuerySnapshot) showsCopy = !_local && result.metadata.isFromCache;
   return result;
 }
 
+const _cache = GetOptions(source: Source.cache);
+
+/// Runs a page's [load] after a change on this phone. First from the phone's copy, so the change shows at once.
+/// Then from the server, because the copy can miss data, or the profile is no longer shared.
+Future<void> afterSave(Future<void> Function() load) async {
+  final running = Completer<void>(); // timers that the load starts keep the zone, and must read the server again
+  try {
+    await runZoned(load, zoneValues: {#afterSave: running});
+  } finally {
+    running.complete();
+  }
+  await load();
+}
+
+/// Ends when the phone's copy has the writes so far. The plugin runs writes and reads on separate threads,
+/// so a read right after a write can otherwise miss it.
+Future<void> _applied = Future.value();
+
+Future<void> _untilApplied(_Op op) async {
+  bool same(Map<String, dynamic>? now) => op.data == null
+      ? now == null
+      : now != null &&
+            op.data!.entries.every(
+              (e) =>
+                  e.key.contains('.') ||
+                  (e.value is! num && e.value is! String && e.value is! bool?) ||
+                  now[e.key] == e.value,
+            );
+  for (var i = 0; i < 50; i++) {
+    Map<String, dynamic>? now;
+    try {
+      now = (await op.doc.get(_cache)).data();
+    } catch (_) {} // not in the copy
+    if (same(now)) return;
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+}
+
+typedef _Op = ({DocumentReference<Map<String, dynamic>> doc, Map<String, dynamic>? data});
+
+/// A batch that also remembers what it writes. Data null = a delete.
+class _Recorder implements WriteBatch {
+  _Recorder(this._batch);
+  final WriteBatch _batch;
+  final done = <_Op>[];
+
+  void _add(DocumentReference doc, Object? data) =>
+      done.add((doc: doc as DocumentReference<Map<String, dynamic>>, data: data as Map<String, dynamic>?));
+
+  @override
+  void delete(DocumentReference document) {
+    _add(document, null);
+    _batch.delete(document);
+  }
+
+  @override
+  void set<T>(DocumentReference<T> document, T data, [SetOptions? options]) {
+    _add(document, data);
+    _batch.set(document, data, options);
+  }
+
+  @override
+  void update<T>(DocumentReference<T> document, T data) {
+    _add(document, data);
+    _batch.update(document, data);
+  }
+
+  @override
+  Future<void> commit() => _batch.commit();
+}
+
 /// Whether the last list came from the phone's copy, which has only what this phone opened before.
 bool showsCopy = false;
 
 /// Whether Android says that the internet works. Without an answer, the read itself finds out.
-Future<bool> _online() async {
+Future<bool> isOnline() async {
   try {
     return await platform.invokeMethod<bool>('online') ?? true;
   } catch (_) {
@@ -404,6 +479,7 @@ Future<String?> reloadFromCloud() async {
 /// Deletes the phone's copy of all profiles. Changes not sent yet are lost.
 Future<void> _clearCopy() async {
   stopWatching(); // terminate() ends the listeners
+  await _applied; // its reads would start Firestore again
   await _fs.terminate();
   await _fs.clearPersistence();
   _offlineUntil = DateTime(0);
@@ -431,17 +507,22 @@ Future<Map<String, dynamic>?> _readLocal() async {
 
 var _saving = Future<void>.value();
 
+/// A file save that has not started yet. It will have all changes until then, so they share it.
+Future<void>? _nextSave;
+
 /// Saves the phone-only profile. Saves run one after the other, and a save replaces the file only when complete.
-Future<void> _saveLocal(FirebaseFirestore fs) => _saving = _saving.catchError((Object _) {}).then((_) async {
-  final data = {
-    for (final c in _profileCols)
-      c: {for (final d in (await fs.collection('profiles').doc('local').collection(c).get()).docs) d.id: d.data()},
-  };
-  final file = await _localFile();
-  final tmp = File('${file.path}.tmp');
-  await tmp.writeAsString(jsonEncode(data), flush: true);
-  await tmp.rename(file.path);
-});
+Future<void> _saveLocal(FirebaseFirestore fs) =>
+    _nextSave ??= _saving = _saving.catchError((Object _) {}).then((_) async {
+      _nextSave = null;
+      final data = {
+        for (final c in _profileCols)
+          c: {for (final d in (await fs.collection('profiles').doc('local').collection(c).get()).docs) d.id: d.data()},
+      };
+      final file = await _localFile();
+      final tmp = File('${file.path}.tmp');
+      await tmp.writeAsString(jsonEncode(data), flush: true);
+      await tmp.rename(file.path);
+    });
 
 /// Opens the phone-only profile, for use without an account. The first start gets the default categories.
 Future<void> startLocal() async {
@@ -495,11 +576,13 @@ Future<void> clearForSignOut() async {
   // The alert text and the listen settings of this user must not go to the next user of the phone.
   await db.rawUpdate('UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL');
   await db.transaction((t) async {
+    final discover = await t.query('listen_apps', where: 'package = ? AND enabled = 1', whereArgs: [_discover]);
     await t.delete('listen_patterns');
     await t.delete('listen_apps');
     // 'listening_off' stays: the app must not start to read notifications again because of a sign-out.
     await t.delete('meta', where: "key = 'listening_synced'");
     await _seedListening(t);
+    if (discover.isEmpty) await t.update('listen_apps', {'enabled': 0}); // the same for only Discover
     await _clearCsvColumns(t);
   });
   lastVendors = {};
@@ -512,23 +595,47 @@ Future<void> clearForSignOut() async {
   await platform.invokeMethod('updateNotice');
 }
 
+DateTime? _leftProfile;
+
+/// Opens the own profile, because the owner of the selected one no longer shares it.
+/// Closes the pages above the tabs: they show the other profile, but would save to the own one.
+Future<void> leaveProfile() async {
+  _leftProfile = DateTime.now();
+  final saved = selectProfile(me);
+  closePages();
+  remoteChanges.value++; // the open tab loads the own profile
+  say('That profile is no longer shared with you. Your own profile is open now.');
+  await saved;
+}
+
 /// Logs a page load that failed. A shared profile that refuses reads is no longer shared, so the own profile opens.
 /// Returns true when the page can load again with the own profile.
 bool loadFailed(Object e, {bool tell = true}) {
   debugPrint('Load failed: $e');
-  if (e is! FirebaseException || e.code != 'permission-denied' || profileId == me) {
+  if ('$e'.contains('already been terminated')) return false; // a sign-out ended it: nothing to tell the user
+  final denied = e is FirebaseException && e.code == 'permission-denied';
+  // Another load of the profile that was just left: it loads again without a message.
+  if (denied && profileId == me && DateTime.now().difference(_leftProfile ?? DateTime(0)).inSeconds < 5) return true;
+  if (!denied || profileId == me) {
     if (tell) {
-      messenger.currentState?.showSnackBar(const SnackBar(content: Text('Could not load your data. Try again.')));
+      say('Could not load your data. Try again.');
     }
     return false;
   }
-  selectProfile(me);
+  leaveProfile();
   return true;
 }
 
 /// Queues writes without waiting for the server. Offline, Firestore keeps them on the phone and sends them
 /// when the connection is back.
-void _send(List<void Function(WriteBatch)> ops) => _write(ops);
+/// Returns void, not a Future: a caller that waits for it would hang offline.
+void _send(List<void Function(WriteBatch)> ops) {
+  final signOuts = _signOuts;
+  _write(ops).then((saved) {
+    if (saved || signOuts != _signOuts) return;
+    say('Your last change was not saved. Try again.');
+  });
+}
 
 /// Connects again at once instead of after the next retry delay, and reads from the server again.
 /// Returns an error message if the server cannot be reached or not all changes are sent.
@@ -563,11 +670,17 @@ void _showPending() => unsynced.value = _earlierPending ? null : _pending;
 Future<bool> _write(List<void Function(WriteBatch)> ops) async {
   final commits = <Future<void>>[];
   for (var i = 0; i < ops.length; i += 500) {
-    final batch = _fs.batch();
+    final batch = _Recorder(_fs.batch());
     for (final op in ops.skip(i).take(500)) {
       op(batch);
     }
     commits.add(batch.commit());
+    if (_local) {
+      _applied = Future.wait([_applied, commits.last]).then((_) {}, onError: (Object _) {});
+      continue;
+    }
+    // A batch applies as a whole, so its first and last write stand for all of them.
+    _applied = Future.wait([_applied, _untilApplied(batch.done.first), _untilApplied(batch.done.last)]);
   }
   _pending++;
   _showPending();
@@ -707,12 +820,16 @@ Future<void> _writeOrThrow(List<void Function(WriteBatch)> ops) async {
   }
 }
 
+/// The last alert that this run of the app queued. An import must not repeat it before the server answers:
+/// that would undo what the user changed in the purchase since then.
+var _queuedTo = 0;
+
 /// Turns raw notifications captured since the last run into purchases of the selected profile.
 /// Each raw row is read once, so deleting a purchase does not bring it back.
 Future<void> importNotifications() async {
   if (_deleting) return; // a write now would stay in the profile that is being deleted
   await _clearImported();
-  final last = await metaValue('last_raw_id') ?? 0;
+  final last = max(await metaValue('last_raw_id') ?? 0, _queuedTo);
   final rows = await db.query('raw_notifications', where: 'id > ?', whereArgs: [last], orderBy: 'id');
   if (rows.isEmpty) return;
   final patterns = {
@@ -736,15 +853,15 @@ Future<void> importNotifications() async {
         }),
   ];
   final target = profileId;
-  final next = rows.last['id'] as int;
+  final next = _queuedTo = rows.last['id'] as int;
   final sending = _write(ops(target)).then((sent) async {
     // A profile that is no longer shared refuses the write. These purchases go to the own profile instead.
     if (sent || target == me) return;
     _send(ops(me, refused: true));
-    await selectProfile(me);
+    await leaveProfile();
   });
   // A refusal can come after this app stops, so the rows stay until the shared profile answers.
-  // Known limit: an offline edit to such a purchase before that answer can be overwritten by the next import.
+  // Known limit: if the app restarts before that answer, the next import overwrites an edit made meanwhile.
   target == me ? await _advance(next) : sending.then((_) => _advance(next));
 }
 
@@ -878,15 +995,31 @@ var lastCategories = <Category>[];
 /// The result of the last profiles(), so that the Profile menu opens with the picture and the name.
 var lastProfiles = <Profile>[];
 
-Future<Map<String, Vendor>> vendors({bool server = false}) async => lastVendors = {
-  for (final d in (await _read(_col('vendors').get, server: server)).docs)
-    d.id: (key: d.id, displayName: d['displayName'] as String?, categoryId: d['categoryId'] as int?),
-};
+Future<Map<String, Vendor>> vendors({bool server = false}) async {
+  final profile = profileId;
+  final all = {
+    for (final d in (await _read(_col('vendors').get, server: server)).docs)
+      d.id: (key: d.id, displayName: d['displayName'] as String?, categoryId: d['categoryId'] as int?),
+  };
+  if (profile == profileId) lastVendors = all; // not after a switch to another profile
+  return all;
+}
 
-Future<List<Category>> categories({bool server = false}) async => lastCategories = [
-  for (final d in (await _read(_col('categories').get, server: server)).docs)
-    (id: int.parse(d.id), name: d['name'] as String, budgetCents: d['budgetCents'] as int?),
-]..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+Future<List<Category>> categories({bool server = false}) async {
+  final profile = profileId;
+  final all = [
+    for (final d in (await _read(_col('categories').get, server: server)).docs)
+      (id: int.parse(d.id), name: d['name'] as String, budgetCents: d['budgetCents'] as int?),
+  ]..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+  if (profile == profileId) lastCategories = all;
+  return all;
+}
+
+Future<void> deleteVendor(String key) async => _send([(b) => b.delete(_col('vendors').doc(key))]);
+
+Future<void> saveVendor(Vendor v) async => _send([
+  (b) => b.set(_col('vendors').doc(v.key), {'displayName': v.displayName, 'categoryId': v.categoryId}),
+]);
 
 /// Saves a purchase (new when [id] is null) and remembers the vendor's display name and category.
 Future<void> savePurchase({
@@ -908,7 +1041,7 @@ Future<void> savePurchase({
       'categoryId': categoryId,
       'note': note,
       'resolved': resolved,
-      'refused': FieldValue.delete(), // the user has seen it
+      'refused': null, // the user has seen it. Not FieldValue.delete(), see _realFieldValues
       if (id == null) ...{'source': 'manual', 'seen': true},
     }, SetOptions(merge: true)),
     // A vendor without letters ("76", "#12") has an empty key, which would be shared by all such vendors.
@@ -1040,6 +1173,7 @@ Future<void> deleteAccountData() async {
       }
       await b.commit().timeout(wait);
     }
+    await setMeta('listening_off', 1); // no more alerts on this phone until the user turns it on again
   } catch (_) {
     _deleting = false;
     rethrow;
@@ -1129,6 +1263,7 @@ Future<void> renameCategory(int id, String name) async => _send([
 /// Reads from the server, because the phone's copy can miss purchases of months not opened yet.
 Future<void> deleteCategory(int id, int? replacement) async {
   final target = profileId; // the user can switch the profile while this reads
+  await _applied;
   Future<List<QueryDocumentSnapshot<Map<String, dynamic>>>> find(String col) async =>
       (await _col(col, target).where('categoryId', isEqualTo: id).get(_server).timeout(const Duration(seconds: 5)))
           .docs;
@@ -1149,10 +1284,13 @@ Future<Map<(int, int), int>> monthBudgets() async => {
 
 /// Sets the default budget. This month and later months lose their own budget, so they use the new default.
 Future<void> setDefaultBudget(int categoryId, int? cents) async {
+  final target = profileId; // the user can switch the profile while this reads
   final now = monthKey(DateTime.now());
-  final budgets = (await _read(_col('monthBudgets').where('categoryId', isEqualTo: categoryId).get)).docs;
+  await _applied;
+  // The phone's copy is enough: the tabs load all month budgets, and watchProfile() keeps them current.
+  final budgets = (await _col('monthBudgets', target).where('categoryId', isEqualTo: categoryId).get(_cache)).docs;
   _send([
-    (b) => b.update(_col('categories').doc('$categoryId'), {'budgetCents': cents}),
+    (b) => b.update(_col('categories', target).doc('$categoryId'), {'budgetCents': cents}),
     for (final d in budgets)
       if (d['month'] as int >= now) (b) => b.delete(d.reference),
   ]);
@@ -1191,8 +1329,15 @@ Future<Map<int?, int>> totals(DateTime from, DateTime to) async {
 /// The user's own profile first, then the profiles shared with them.
 Future<List<Profile>> profiles() async => lastProfiles = [
   for (final d in (await _read(_fs.collection('profiles').where('members', arrayContains: me).get)).docs)
-    (id: d.id, name: d['name'] as String),
+    _sharedProfile(d.id, d.data()),
 ]..sort((a, b) => a.id == me ? -1 : (b.id == me ? 1 : a.name.compareTo(b.name)));
+
+/// The owner writes these fields, so a wrong type must not break the Profile menu of the members.
+Profile _sharedProfile(String id, Map<String, dynamic> d) {
+  final name = d['name'], emails = d['emails'];
+  final email = emails is Map ? emails[id] : null;
+  return (id: id, name: name is String ? name : '', email: email is String ? email : null);
+}
 
 /// The people who can open the user's own profile, by uid, with their email.
 Future<Map<String, String>> sharedWith() async {

@@ -6,6 +6,45 @@ import 'logic.dart';
 import 'main.dart' show AccountButton, pushPage, shownTab;
 import 'month_bar.dart';
 import 'purchases_page.dart' show askText, PurchasesPage;
+import 'spending_page.dart';
+import 'spinner.dart';
+
+enum BudgetSort {
+  spent('Amount spent'),
+  over('Over budget'),
+  name('Name');
+
+  const BudgetSort(this.label);
+  final String label;
+}
+
+/// Compares two categories. For [BudgetSort.over], categories without a budget are always last.
+int Function(Category, Category) sortCategories(
+  BudgetSort sort, {
+  required bool descending,
+  required int Function(Category) spent,
+  required int? Function(Category) budget,
+}) {
+  int name(Category a, Category b) => a.name.toLowerCase().compareTo(b.name.toLowerCase());
+  int flip(int order) => descending ? -order : order;
+  return (a, b) {
+    final order = switch (sort) {
+      BudgetSort.name => flip(name(a, b)),
+      BudgetSort.over => switch ((budget(a), budget(b))) {
+        (final x?, final y?) => flip((spent(a) - x).compareTo(spent(b) - y)),
+        (final x, final y) => (x == null ? 1 : 0) - (y == null ? 1 : 0),
+      },
+      BudgetSort.spent => 0,
+    };
+    if (order != 0) return order;
+    final bySpent = flip(spent(a).compareTo(spent(b)));
+    return bySpent != 0 ? bySpent : name(a, b);
+  };
+}
+
+// The sort and direction start as highest spending first each time the app opens.
+var _sort = BudgetSort.spent;
+var _descending = true;
 
 // Kept outside the widget so they survive switching tabs. In whole-year mode, _month is January.
 DateTime _month = thisMonth();
@@ -25,7 +64,7 @@ class _BudgetPageState extends State<BudgetPage> {
   Map<int?, int> _totals = {};
   Map<(int, int), int> _monthBudgets = {};
   List<Income> _incomes = [];
-  bool _loaded = false;
+  bool _loaded = false, _failed = false;
   String _profile = profileId; // the profile of the shown data
 
   @override
@@ -38,7 +77,9 @@ class _BudgetPageState extends State<BudgetPage> {
   }
 
   void _loadIfShown() {
-    if (shownTab.value == 1) _load();
+    if (shownTab.value != 1) return;
+    // A change on another page or tab shows at once.
+    _loaded && _profile == profileId ? afterSave(_load) : _load();
   }
 
   @override
@@ -78,7 +119,12 @@ class _BudgetPageState extends State<BudgetPage> {
         await incomes(),
       );
     } catch (e) {
-      if (loadFailed(e) && mounted) _load();
+      if (!mounted) return;
+      if (loadFailed(e)) {
+        _load();
+      } else {
+        setState(() => _failed = true);
+      }
       return;
     }
     if (!mounted || load != _newest) return;
@@ -88,6 +134,7 @@ class _BudgetPageState extends State<BudgetPage> {
       _monthBudgets = b;
       _incomes = i;
       _loaded = true;
+      _failed = false;
     });
   }
 
@@ -113,13 +160,13 @@ class _BudgetPageState extends State<BudgetPage> {
       current == null ? '' : (current / 100).toStringAsFixed(2),
       prefix: r'$ ',
       hint: 'Leave empty to use the default budget',
+      valid: (s) => s.trim().isEmpty || typedCents(s) != null,
     );
     if (text == null) return;
-    final value = double.tryParse(text.replaceAll(RegExp(r'[$,\s]'), ''));
-    final cents = value == null || value < 0 ? null : (value * 100).round();
+    final cents = typedCents(text);
     // A value equal to the default is not stored, so the month keeps following the default.
     await setMonthBudget(c.id, key, cents == c.budgetCents ? null : cents);
-    _load();
+    afterSave(_load);
   }
 
   @override
@@ -129,10 +176,10 @@ class _BudgetPageState extends State<BudgetPage> {
     final spent = _totals.values.fold(0, (a, b) => a + b);
     final budget = _categories.fold(0, (a, c) => a + (_budget(c) ?? 0));
     final uncategorized = _totals[null] ?? 0;
-    // Show categories with spending or a budget, highest spending first.
-    final shown = _categories.where((c) => (_totals[c.id] ?? 0) != 0 || _budget(c) != null).toList()
-      ..sort((a, b) => (_totals[b.id] ?? 0).compareTo(_totals[a.id] ?? 0));
-    final hidden = _categories.where((c) => !shown.contains(c)).toList();
+    final order = sortCategories(_sort, descending: _descending, spent: (c) => _totals[c.id] ?? 0, budget: _budget);
+    // Show categories with spending or a budget.
+    final shown = _categories.where((c) => (_totals[c.id] ?? 0) != 0 || _budget(c) != null).toList()..sort(order);
+    final hidden = _categories.where((c) => !shown.contains(c)).toList()..sort(order);
     final bar = monthBar(
       context,
       _month,
@@ -149,16 +196,39 @@ class _BudgetPageState extends State<BudgetPage> {
     );
 
     return Scaffold(
-      appBar: AppBar(title: bar.title, actions: [...bar.actions, const AccountButton()]),
+      appBar: AppBar(
+        titleSpacing: 4,
+        title: bar.title,
+        actions: [
+          ...bar.actions,
+          sortMenu(
+            _sort,
+            {for (final s in BudgetSort.values) s: s.label},
+            descending: _descending,
+            onSort: (s) => setState(() {
+              _sort = s;
+              _descending = s != BudgetSort.name; // names start at A, amounts at the highest
+            }),
+            onDirection: (down) => setState(() => _descending = down),
+          ),
+          const AccountButton(),
+        ],
+      ),
       body: !_loaded
           // Pull down to try again if the load failed.
           ? RefreshIndicator(
               onRefresh: _refresh,
               child: ListView(
-                children: const [
+                children: [
                   Padding(
-                    padding: EdgeInsets.only(top: 160),
-                    child: Center(child: CircularProgressIndicator()),
+                    padding: const EdgeInsets.only(top: 160),
+                    child: Loading(
+                      failed: _failed,
+                      retry: () {
+                        setState(() => _failed = false);
+                        _load();
+                      },
+                    ),
                   ),
                 ],
               ),
@@ -174,6 +244,8 @@ class _BudgetPageState extends State<BudgetPage> {
                           ? 'spent of ${dollars(budget)} budgeted'
                           : 'spent. Set default budgets in the Profile menu',
                     ),
+                    trailing: const Icon(Icons.pie_chart_outline, semanticLabel: 'Show a pie chart'),
+                    onTap: _openChart,
                   ),
                   _incomeTile(spent),
                   if (uncategorized != 0)
@@ -181,7 +253,7 @@ class _BudgetPageState extends State<BudgetPage> {
                       leading: Icon(Icons.help_outline, color: colors.error),
                       title: const Text('Uncategorized'),
                       subtitle: const Text('Tap to pick categories'),
-                      trailing: Text('${dollars(uncategorized)} spent', style: text.titleMedium),
+                      trailing: _amount('${dollars(uncategorized)} spent', text.titleMedium),
                       onTap: () => _openList('Uncategorized', null),
                     ),
                   const Divider(),
@@ -196,6 +268,15 @@ class _BudgetPageState extends State<BudgetPage> {
             ),
     );
   }
+
+  /// An amount at the end of a row. Leaves room for the name with a large font.
+  Widget _amount(String amount, TextStyle? style) => ConstrainedBox(
+    constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.45),
+    child: FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Text(amount, style: style),
+    ),
+  );
 
   /// Income for the shown period, compared with the budget and the spending.
   Widget _incomeTile(int spent) {
@@ -219,10 +300,21 @@ class _BudgetPageState extends State<BudgetPage> {
           ? null
           : () async {
               await pushPage(context, IncomesPage(month: _month));
-              _load();
+              afterSave(_load);
             },
     );
   }
+
+  Future<void> _openChart() => pushPage(
+    context,
+    SpendingPage(
+      period: _wholeYear ? '${_month.year}' : formatMonth(_month),
+      totals: _totals,
+      categories: _categories,
+      load: () async => (await totals(_month, periodEnd(_month, _wholeYear)), await categories()),
+      openCategory: _openList,
+    ),
+  );
 
   /// Shows the purchases of one category, or of no category, in the shown period.
   Future<void> _openList(String title, int? categoryId) async {
@@ -238,7 +330,7 @@ class _BudgetPageState extends State<BudgetPage> {
         ),
       ),
     );
-    _load();
+    afterSave(_load);
   }
 
   Widget _categoryTile(Category c, int spent) {
@@ -250,9 +342,9 @@ class _BudgetPageState extends State<BudgetPage> {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
+          _amount(
             budget == null ? '${dollars(spent)} spent' : '${dollars(spent)} / ${dollars(budget)}',
-            style: over ? TextStyle(color: colors.error, fontWeight: FontWeight.bold) : null,
+            over ? TextStyle(color: colors.error, fontWeight: FontWeight.bold) : null,
           ),
           if (!_wholeYear)
             IconButton(

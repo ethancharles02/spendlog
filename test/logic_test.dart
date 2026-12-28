@@ -1,4 +1,6 @@
+import 'package:spendlog/budget_page.dart';
 import 'package:spendlog/logic.dart';
+import 'package:spendlog/spending_page.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -68,6 +70,44 @@ void main() {
     expect(nameOptions('', names), names);
     expect(nameOptions('kroger', names), []); // already exact
     expect(nameOptions("JOE'S DINER #2", names), ['Joes Diner']);
+  });
+
+  test('sortCategories', () {
+    // name: (spent, budget)
+    const data = {'gifts': (500, null), 'Auto': (900, 1000), 'Dining': (300, 100), 'Pets': (700, null)};
+    List<String> sorted(BudgetSort sort, bool descending) =>
+        ([for (final (i, n) in data.keys.indexed) (id: i, name: n, budgetCents: null)]..sort(
+              sortCategories(
+                sort,
+                descending: descending,
+                spent: (c) => data[c.name]!.$1,
+                budget: (c) => data[c.name]!.$2,
+              ),
+            ))
+            .map((c) => c.name)
+            .toList();
+    expect(sorted(BudgetSort.spent, true), ['Auto', 'Pets', 'gifts', 'Dining']);
+    expect(sorted(BudgetSort.name, false), ['Auto', 'Dining', 'gifts', 'Pets']);
+    expect(sorted(BudgetSort.over, true), ['Dining', 'Auto', 'Pets', 'gifts']);
+    expect(sorted(BudgetSort.over, false), ['Auto', 'Dining', 'gifts', 'Pets']); // no budget stays last
+  });
+
+  test('spendingRows', () {
+    final categories = [for (var i = 1; i <= 10; i++) (id: i, name: 'C$i', budgetCents: null)];
+    final few = spendingRows({1: 100, 2: 300, null: 200, 3: -50, 4: 0}, categories);
+    expect(few.rows.map((r) => r.name), ['C2', 'Uncategorized', 'C1', 'C3']);
+    expect((few.own, few.sliced), (3, 3)); // a refund has no slice
+    expect(spendingRows({for (var i = 1; i <= 8; i++) i: i}, categories).own, 8);
+    final many = spendingRows({for (var i = 1; i <= 10; i++) i: i}, categories);
+    expect((many.own, many.sliced), (7, 10)); // the other 3 share a slice
+  });
+
+  test('typedCents', () {
+    expect(typedCents(r'$1,250.50 '), 125050);
+    expect(typedCents('0'), 0);
+    for (final wrong in ['', '1.2.3', '-5', 'abc', 'NaN']) {
+      expect(typedCents(wrong), isNull);
+    }
   });
 
   test('dollars', () {

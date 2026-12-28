@@ -53,6 +53,18 @@ Future<T> withSpinner<T>(BuildContext context, String label, Future<T> Function(
   }
 }
 
+/// The body of a page without data yet: a spinner, or a button to try again when the load failed.
+class Loading extends StatelessWidget {
+  const Loading({super.key, required this.failed, required this.retry});
+  final bool failed;
+  final VoidCallback retry;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: failed ? FilledButton(onPressed: retry, child: const Text('Try again')) : const CircularProgressIndicator(),
+  );
+}
+
 class SmallSpinner extends StatelessWidget {
   const SmallSpinner({super.key});
 

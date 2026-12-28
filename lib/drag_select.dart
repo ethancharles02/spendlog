@@ -33,13 +33,18 @@ mixin DragSelect<W extends StatefulWidget> on State<W> {
 
   void toggle(int id) => setState(() => selected.remove(id) || selected.add(id));
 
-  Widget selectableRow(int index, Widget row) =>
-      MetaData(metaData: index, behavior: HitTestBehavior.translucent, child: row);
+  Widget selectableRow(int index, Widget row) => MetaData(
+    metaData: index,
+    behavior: HitTestBehavior.translucent,
+    // A screen reader cannot drag, so its long press selects the one row.
+    child: Semantics(onLongPress: () => toggle(rowIds[index]), child: row),
+  );
 
   Widget selectionGestures(Widget list) => GestureDetector(
     onLongPressStart: _dragStarted,
     onLongPressMoveUpdate: (d) => _dragTo(_dragAt = d.globalPosition),
     onLongPressEnd: (_) => _dragEnded(),
+    excludeFromSemantics: true,
     child: list,
   );
 

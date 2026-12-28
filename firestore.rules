@@ -12,10 +12,16 @@ service cloud.firestore {
     // profiles/{owner uid}: members = the owner and the people who accepted an invite.
     match /profiles/{pid} {
       allow read: if signedIn() && (request.auth.uid == pid || request.auth.uid in resource.data.members);
-      allow create: if signedIn() && request.auth.uid == pid && request.resource.data.members == [pid];
+      allow create: if signedIn() && request.auth.uid == pid && request.resource.data.members == [pid]
+          && request.resource.data.name is string
+          && request.resource.data.emails.keys().hasOnly([pid]) && request.resource.data.emails[pid] == email();
       // The owner can change anything, stays a member, and can only remove members, never add them.
       allow update: if signedIn() && request.auth.uid == pid && pid in request.resource.data.members
           && request.resource.data.members.hasOnly(resource.data.members)
+          // Members see the name and this email, so it must be the owner's own. An old address can stay.
+          && request.resource.data.name is string && request.resource.data.emails is map
+          && (request.resource.data.emails.get(pid, '') == email()
+            || request.resource.data.emails.get(pid, '') == resource.data.emails.get(pid, ''))
         // Someone with an invite can add only themselves, and must use up the invite in the same write.
         || signedIn()
           && exists(/databases/$(database)/documents/invites/$(pid + '_' + email()))

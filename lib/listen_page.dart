@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'db.dart';
 import 'logic.dart';
-import 'main.dart' show InfoButton, askNotificationAccess, platform;
+import 'main.dart' show InfoButton, askNotificationAccess, platform, say;
 import 'profile_page.dart' show openPanel;
 import 'spinner.dart';
 
@@ -203,14 +203,17 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Switch(
-                    value: a.enabled,
-                    onChanged: _listening
-                        ? (on) async {
-                            await setListenAppEnabled(a.package, on);
-                            _load();
-                          }
-                        : null,
+                  Semantics(
+                    label: 'Listen to ${a.label}',
+                    child: Switch(
+                      value: a.enabled,
+                      onChanged: _listening
+                          ? (on) async {
+                              await setListenAppEnabled(a.package, on);
+                              _load();
+                            }
+                          : null,
+                    ),
                   ),
                   IconButton(
                     tooltip: 'Stop listening',
@@ -231,6 +234,16 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
                   onPressed: () async {
                     await deletePattern(p.id);
                     _load();
+                    say(
+                      'Deleted the pattern.',
+                      action: SnackBarAction(
+                        label: 'Undo',
+                        onPressed: () async {
+                          await savePattern(a.package, null, p.pattern);
+                          if (mounted) _load();
+                        },
+                      ),
+                    );
                   },
                 ),
               ),

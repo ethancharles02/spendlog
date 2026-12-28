@@ -6,13 +6,11 @@ import 'package:flutter/services.dart';
 import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
-import 'main.dart' show platform, pushPage;
+import 'main.dart' show platform, pushPage, say;
 import 'spinner.dart';
 
 /// Reads purchases from a CSV file, such as one from Export to CSV, and shows them before they are added.
 Future<void> importCsv(BuildContext context) async {
-  final messenger = ScaffoldMessenger.of(context);
-  void say(String s) => messenger.showSnackBar(SnackBar(content: Text(s)));
   final String? text;
   try {
     text = await withSpinner(context, 'Opening the file…', () => platform.invokeMethod<String>('pickTextFile'));
@@ -201,7 +199,6 @@ class _PreviewPageState extends State<_PreviewPage> with DragSelect {
                 ? null
                 : () async {
                     setState(() => _busy = true);
-                    final messenger = ScaffoldMessenger.of(context);
                     try {
                       await withSpinner(
                         context,
@@ -213,11 +210,11 @@ class _PreviewPageState extends State<_PreviewPage> with DragSelect {
                       );
                     } catch (e) {
                       debugPrint('Import failed: $e');
-                      messenger.showSnackBar(const SnackBar(content: Text('Could not import. Try again.')));
+                      say('Could not import. Try again.');
                       if (mounted) setState(() => _busy = false);
                       return;
                     }
-                    messenger.showSnackBar(SnackBar(content: Text('Imported $count.')));
+                    say('Imported $count.');
                     if (!context.mounted) return;
                     Navigator.pop(context);
                   },
