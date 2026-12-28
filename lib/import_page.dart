@@ -7,6 +7,7 @@ import 'db.dart';
 import 'drag_select.dart';
 import 'logic.dart';
 import 'main.dart' show platform, pushPage;
+import 'spinner.dart';
 
 /// Reads purchases from a CSV file, such as one from Export to CSV, and shows them before they are added.
 Future<void> importCsv(BuildContext context) async {
@@ -14,7 +15,7 @@ Future<void> importCsv(BuildContext context) async {
   void say(String s) => messenger.showSnackBar(SnackBar(content: Text(s)));
   final String? text;
   try {
-    text = await platform.invokeMethod<String>('pickTextFile');
+    text = await withSpinner(context, 'Opening the file…', () => platform.invokeMethod<String>('pickTextFile'));
   } on PlatformException catch (e) {
     return say('Could not read that file: ${e.message}');
   }
@@ -164,7 +165,7 @@ class _PreviewPageState extends State<_PreviewPage> with DragSelect {
       });
     } catch (e) {
       debugPrint('Import check failed: $e');
-      final unshared = loadFailed(e);
+      final unshared = loadFailed(e, tell: false);
       if (!mounted) return;
       setState(
         () => _error = unshared
@@ -202,10 +203,14 @@ class _PreviewPageState extends State<_PreviewPage> with DragSelect {
                     setState(() => _busy = true);
                     final messenger = ScaffoldMessenger.of(context);
                     try {
-                      await importPurchases([
-                        for (final (i, r) in widget.rows.indexed)
-                          if (selected.contains(i)) r,
-                      ]);
+                      await withSpinner(
+                        context,
+                        'Importing…',
+                        () => importPurchases([
+                          for (final (i, r) in widget.rows.indexed)
+                            if (selected.contains(i)) r,
+                        ]),
+                      );
                     } catch (e) {
                       debugPrint('Import failed: $e');
                       messenger.showSnackBar(const SnackBar(content: Text('Could not import. Try again.')));

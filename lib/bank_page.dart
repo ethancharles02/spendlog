@@ -5,6 +5,7 @@ import 'drag_select.dart';
 import 'logic.dart';
 import 'main.dart' show AccountButton, InfoButton, platform, pushPage, shownTab;
 import 'purchases_page.dart' show openPurchaseForm;
+import 'spinner.dart';
 
 /// Imports a bank CSV, lets the user confirm the matches, and lists the charges that match no purchase in the log.
 class BankPage extends StatefulWidget {
@@ -47,7 +48,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
   Future<void> _import() async {
     final String? text;
     try {
-      text = await platform.invokeMethod<String>('pickTextFile');
+      text = await withSpinner(context, 'Opening the file…', () => platform.invokeMethod<String>('pickTextFile'));
     } on Exception catch (e) {
       return _say('Could not read that file: $e');
     }
@@ -57,10 +58,12 @@ class _BankPageState extends State<BankPage> with DragSelect {
     final h = headerIndex(rows);
     final header = rows[h], data = rows.sublist(h + 1);
     final mapping = await csvMapping(header) ?? await _chooseColumns(header, data, null);
-    if (mapping == null) return;
-    _header = header;
-    _data = data;
-    _mapping = mapping;
+    if (mapping == null || !mounted) return;
+    setState(() {
+      _header = header;
+      _data = data;
+      _mapping = mapping;
+    });
     _match();
   }
 
@@ -260,7 +263,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
               ),
             )
           : _matchedProfile != profileId
-          ? const ListTile(title: Text('Matching…'))
+          ? const Center(child: CircularProgressIndicator())
           : selectionGestures(
               ListView(
                 key: selectionListKey,

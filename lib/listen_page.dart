@@ -6,6 +6,7 @@ import 'db.dart';
 import 'logic.dart';
 import 'main.dart' show InfoButton, askNotificationAccess, platform;
 import 'profile_page.dart' show openPanel;
+import 'spinner.dart';
 
 /// The apps whose notifications become purchases, each with the patterns that read them.
 class ListenAppsPage extends StatefulWidget {
@@ -26,6 +27,8 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
     super.initState();
     _lifecycle;
     _load();
+    // Right after a sign-in, the settings of the account can still be on their way.
+    listeningLoaded.then((_) => _load());
   }
 
   @override
@@ -53,8 +56,9 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
   }
 
   Future<void> _addApp() async {
+    final all = await withSpinner(context, 'Loading apps…', () => platform.invokeListMethod<List>('apps'));
     final installed = [
-      for (final a in await platform.invokeListMethod<List>('apps') ?? [])
+      for (final a in all ?? [])
         if (!_apps.any((l) => l.package == a[0])) (package: a[0] as String, label: a[1] as String),
     ]..sort((a, b) => a.label.toLowerCase().compareTo(b.label.toLowerCase()));
     if (!mounted) return;

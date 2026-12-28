@@ -8,11 +8,12 @@ import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_inte
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart' show SnackBar, Text;
 import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import 'logic.dart';
-import 'main.dart' show platform;
+import 'main.dart' show messenger, platform;
 
 // Profiles live in Firestore: profiles/{owner uid}/{purchases, categories, vendors, monthBudgets, incomes}.
 // Without sign-in, an in-memory Firestore holds the profile 'local' and saves it to local_data.json on this phone.
@@ -153,13 +154,19 @@ Future<void> _v9(Database db) async {
 
 /// The listen settings of a new phone: Discover with its pattern.
 Future<void> _seedListening(DatabaseExecutor db) async {
-  const discover = 'com.discoverfinancial.mobile';
-  await db.insert('listen_apps', {'package': discover, 'label': 'Discover'});
-  await db.insert('listen_patterns', {
-    'package': discover,
-    'pattern': 'A transaction of {amount} has been initiated at {vendor} on',
-  });
+  await db.insert('listen_apps', {'package': _discover, 'label': 'Discover'});
+  await db.insert('listen_patterns', {'package': _discover, 'pattern': _discoverPattern});
 }
+
+const _discover = 'com.discoverfinancial.mobile';
+const _discoverPattern = 'A transaction of {amount} has been initiated at {vendor} on';
+
+/// Whether [apps] is what [_seedListening] makes, so the user changed nothing on this phone.
+bool _isSeed(List<ListenApp> apps) =>
+    apps.length == 1 &&
+    apps.first.package == _discover &&
+    apps.first.enabled &&
+    apps.first.patterns.map((p) => p.pattern).join('\n') == _discoverPattern;
 
 // An app that is turned off keeps its patterns.
 Future<void> _v10(Database db) => db.execute('ALTER TABLE listen_apps ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1');
@@ -244,6 +251,9 @@ Future<void> _saveListening() async {
   ]);
 }
 
+/// Ends when the listen settings of the account are on this phone.
+Future<void> listeningLoaded = Future.value();
+
 /// At sign-in, the account's listen settings replace the phone's. The first time on this phone, the two merge,
 /// so that a phone with only the default app does not replace the apps of another phone.
 Future<void> _loadListening() async {
@@ -257,9 +267,11 @@ Future<void> _loadListening() async {
   if (signOuts != _signOuts) return; // signed out meanwhile: the rules must not go to the next account
   final l = d.data()?['listening'] as Map?;
   final first = await metaValue('listening_synced') != 1;
+  // Without own changes on this phone there is nothing to merge: what the user turned off or deleted stays so.
+  final replace = !first || _isSeed(await listenApps());
   if (l != null) {
     await db.transaction((t) async {
-      if (!first) {
+      if (replace) {
         await t.delete('listen_patterns');
         await t.delete('listen_apps');
       }
@@ -281,7 +293,7 @@ Future<void> _loadListening() async {
         }
       }
     });
-    if (!first) await setMeta('listening_off', l['off'] == true ? 1 : 0);
+    if (replace) await setMeta('listening_off', l['off'] == true ? 1 : 0);
   }
   await setMeta('listening_synced', 1);
   if (first || l == null) await _saveListening();
@@ -346,15 +358,37 @@ var _offlineUntil = DateTime(0);
 Future<S> _read<S>(Future<S> Function([GetOptions? options]) get, {bool server = false}) async {
   if (server) return get(_server).timeout(const Duration(seconds: 10));
   const cache = GetOptions(source: Source.cache);
-  if (DateTime.now().isBefore(_offlineUntil)) return get(cache);
+  S result;
+  if (DateTime.now().isBefore(_offlineUntil)) {
+    result = await get(cache);
+  } else {
+    try {
+      // Online means slow at most, so wait longer: the copy can miss data. Some working networks look offline.
+      result = await get().timeout(Duration(seconds: await _online() ? 10 : 3));
+    } catch (e) {
+      if (e is! TimeoutException && !(e is FirebaseException && e.code == 'unavailable')) rethrow;
+      _offlineUntil = DateTime.now().add(const Duration(minutes: 1));
+      result = await get(cache);
+    }
+  }
+  if (result is QuerySnapshot) showsCopy = !_local && result.metadata.isFromCache;
+  return result;
+}
+
+/// Whether the last list came from the phone's copy, which has only what this phone opened before.
+bool showsCopy = false;
+
+/// Whether Android says that the internet works. Without an answer, the read itself finds out.
+Future<bool> _online() async {
   try {
-    return await get().timeout(const Duration(seconds: 3));
-  } catch (e) {
-    if (e is! TimeoutException && !(e is FirebaseException && e.code == 'unavailable')) rethrow;
-    _offlineUntil = DateTime.now().add(const Duration(minutes: 1));
-    return get(cache);
+    return await platform.invokeMethod<bool>('online') ?? true;
+  } catch (_) {
+    return true;
   }
 }
+
+/// For a pull to refresh: the next read asks the server, also right after a slow answer.
+void askServerAgain() => _offlineUntil = DateTime(0);
 
 /// Deletes the phone's copy of the profiles, so that the next reads download everything again.
 /// Returns an error message instead if the server cannot be reached or changes made offline are not sent yet,
@@ -363,6 +397,7 @@ Future<String?> reloadFromCloud() async {
   final error = await _sendAll();
   if (error != null) return error;
   await _clearCopy();
+  remoteChanges.value++; // a tab that loaded during this can have failed
   return null;
 }
 
@@ -462,7 +497,8 @@ Future<void> clearForSignOut() async {
   await db.transaction((t) async {
     await t.delete('listen_patterns');
     await t.delete('listen_apps');
-    await t.delete('meta', where: "key IN ('listening_off', 'listening_synced')");
+    // 'listening_off' stays: the app must not start to read notifications again because of a sign-out.
+    await t.delete('meta', where: "key = 'listening_synced'");
     await _seedListening(t);
     await _clearCsvColumns(t);
   });
@@ -478,9 +514,14 @@ Future<void> clearForSignOut() async {
 
 /// Logs a page load that failed. A shared profile that refuses reads is no longer shared, so the own profile opens.
 /// Returns true when the page can load again with the own profile.
-bool loadFailed(Object e) {
+bool loadFailed(Object e, {bool tell = true}) {
   debugPrint('Load failed: $e');
-  if (e is! FirebaseException || e.code != 'permission-denied' || profileId == me) return false;
+  if (e is! FirebaseException || e.code != 'permission-denied' || profileId == me) {
+    if (tell) {
+      messenger.currentState?.showSnackBar(const SnackBar(content: Text('Could not load your data. Try again.')));
+    }
+    return false;
+  }
   selectProfile(me);
   return true;
 }
@@ -588,7 +629,8 @@ Future<int> startSession(User user) async {
   );
   // The profile selected last time. If it is no longer shared, its first read fails and the own profile opens.
   if (profile.exists) profileId = await _pref('profile_$me') ?? me;
-  _loadListening().ignore(); // not awaited, so an offline start stays fast
+  // Not awaited, so an offline start stays fast.
+  listeningLoaded = _loadListening().catchError((Object e) => debugPrint('Listen settings failed: $e'));
   return moved;
 }
 
@@ -1086,15 +1128,17 @@ Future<void> renameCategory(int id, String name) async => _send([
 /// Deletes a category. Its purchases and remembered vendors move to [replacement] (null = uncategorized).
 /// Reads from the server, because the phone's copy can miss purchases of months not opened yet.
 Future<void> deleteCategory(int id, int? replacement) async {
+  final target = profileId; // the user can switch the profile while this reads
   Future<List<QueryDocumentSnapshot<Map<String, dynamic>>>> find(String col) async =>
-      (await _col(col).where('categoryId', isEqualTo: id).get(_server).timeout(const Duration(seconds: 5))).docs;
-  final inUse = [...await find('purchases'), ...await find('vendors')];
-  final budgets = await find('monthBudgets');
+      (await _col(col, target).where('categoryId', isEqualTo: id).get(_server).timeout(const Duration(seconds: 5)))
+          .docs;
+  final [purchases, vendors, budgets] = await Future.wait([find('purchases'), find('vendors'), find('monthBudgets')]);
   _send([
-    for (final d in inUse) (b) => b.update(d.reference, {'categoryId': replacement}),
+    for (final d in [...purchases, ...vendors]) (b) => b.update(d.reference, {'categoryId': replacement}),
     for (final d in budgets) (b) => b.delete(d.reference),
-    (b) => b.delete(_col('categories').doc('$id')),
+    (b) => b.delete(_col('categories', target).doc('$id')),
   ]);
+  remoteChanges.value++; // the open pages load again
 }
 
 /// The budgets set for single months, by (category id, month key).
@@ -1190,14 +1234,14 @@ Future<void> sendInvites(List<String> emails) async => _send([
 /// Deletes an invite: the receiver declines it, or the sender takes it back.
 Future<void> deleteInvite(Invite i) async => _send([(b) => b.delete(_inviteDoc(i.from, i.to))]);
 
-/// Joins the sender's profile. Returns false if Firestore refused, for example while offline.
-Future<bool> acceptInvite(Invite i) => _write([
+/// Joins the sender's profile. Returns false if Firestore refused, and null if it did not answer yet.
+Future<bool?> acceptInvite(Invite i) => _write([
   (b) => b.update(_profile(i.from), {
     'members': FieldValue.arrayUnion([me]),
     'emails.$me': myEmail,
   }),
   (b) => b.delete(_inviteDoc(i.from, i.to)),
-]);
+]).then<bool?>((ok) => ok).timeout(const Duration(seconds: 10), onTimeout: () => null);
 
 Future<int?> metaValue(String key) async =>
     Sqflite.firstIntValue(await db.query('meta', columns: ['value'], where: 'key = ?', whereArgs: [key]));

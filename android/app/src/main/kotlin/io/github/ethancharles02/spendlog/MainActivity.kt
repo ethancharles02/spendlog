@@ -5,6 +5,8 @@ import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -21,6 +23,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import kotlin.concurrent.thread
 
 private const val PICK_FILE = 1
 private const val PICK_EMAIL = 2
@@ -49,15 +52,21 @@ class MainActivity : FlutterActivity() {
                     CardListener.updateNotice(this, alert = false)
                     result.success(null)
                 }
+                // Whether the phone has a working internet connection.
+                "online" -> result.success(
+                    getSystemService(ConnectivityManager::class.java).run {
+                        getNetworkCapabilities(activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    }
+                )
                 // Returns [package, label] pairs of the apps in the launcher.
-                "apps" -> result.success(
+                "apps" -> inBackground(result, "apps_failed") {
                     CardListener.smsApps(this).let { sms ->
                         packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
                             .filter { it.activityInfo.packageName !in sms }
                             .map { listOf(it.activityInfo.packageName, it.loadLabel(packageManager).toString()) }
                             .distinctBy { it[0] }
                     }
-                )
+                }
                 // Returns the app's icon as a PNG, or null if the app is not installed.
                 "icon" -> result.success(runCatching {
                     val d = packageManager.getApplicationIcon(call.arguments as String)
@@ -227,10 +236,17 @@ class MainActivity : FlutterActivity() {
         if (requestCode != PICK_FILE) return
         val result = pendingPick ?: return
         pendingPick = null
-        try {
-            result.success(data?.data?.let { uri -> contentResolver.openInputStream(uri)?.use { it.readBytes().decodeToString() } })
-        } catch (e: Exception) {
-            result.error("read_failed", e.message, null)
+        // A file in cloud storage downloads while it is read.
+        inBackground(result, "read_failed") {
+            data?.data?.let { uri -> contentResolver.openInputStream(uri)?.use { it.readBytes().decodeToString() } }
+        }
+    }
+
+    /// Runs slow [work] off the main thread, which draws the app, then answers with its value or its error.
+    private fun inBackground(result: MethodChannel.Result, code: String, work: () -> Any?) {
+        thread {
+            val value = runCatching(work)
+            runOnUiThread { value.fold({ result.success(it) }, { result.error(code, it.message, null) }) }
         }
     }
 }

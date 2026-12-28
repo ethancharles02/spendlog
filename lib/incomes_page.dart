@@ -81,6 +81,7 @@ class IncomesPage extends StatefulWidget {
 
 class _IncomesPageState extends State<IncomesPage> {
   List<Income> _incomes = [];
+  bool _loaded = false;
 
   int get _key => monthKey(widget.month);
 
@@ -91,9 +92,19 @@ class _IncomesPageState extends State<IncomesPage> {
   }
 
   Future<void> _load() async {
-    final i = await incomes();
+    final List<Income> i;
+    try {
+      i = await incomes();
+    } catch (e) {
+      if (loadFailed(e) && mounted) return _load();
+      if (mounted) setState(() => _loaded = true); // ends the spinner
+      return;
+    }
     if (!mounted) return;
-    setState(() => _incomes = i);
+    setState(() {
+      _loaded = true;
+      _incomes = i;
+    });
   }
 
   Future<void> _add() async {
@@ -115,22 +126,24 @@ class _IncomesPageState extends State<IncomesPage> {
         onPressed: _add,
         child: const Icon(Icons.add),
       ),
-      body: ListView(
-        padding: const EdgeInsets.only(bottom: 88),
-        children: [
-          ListTile(
-            title: Text('Every month', style: primary),
-            subtitle: const Text('Change these in the Profile menu, in Budgets and income.'),
-          ),
-          for (final i in defaults)
-            ListTile(title: Text(i.note.isEmpty ? 'Income' : i.note), trailing: Text(dollars(i.cents))),
-          if (defaults.isEmpty) const ListTile(title: Text('None')),
-          const Divider(),
-          ListTile(title: Text('This month only', style: primary)),
-          for (final i in oneTime) incomeTile(context, i, _load),
-          if (oneTime.isEmpty) const ListTile(title: Text('None. Tap + to add one.')),
-        ],
-      ),
+      body: !_loaded
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.only(bottom: 88),
+              children: [
+                ListTile(
+                  title: Text('Every month', style: primary),
+                  subtitle: const Text('Change these in the Profile menu, in Budgets and income.'),
+                ),
+                for (final i in defaults)
+                  ListTile(title: Text(i.note.isEmpty ? 'Income' : i.note), trailing: Text(dollars(i.cents))),
+                if (defaults.isEmpty) const ListTile(title: Text('None')),
+                const Divider(),
+                ListTile(title: Text('This month only', style: primary)),
+                for (final i in oneTime) incomeTile(context, i, _load),
+                if (oneTime.isEmpty) const ListTile(title: Text('None. Tap + to add one.')),
+              ],
+            ),
     );
   }
 }

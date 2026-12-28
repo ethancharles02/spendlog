@@ -7,6 +7,7 @@ import 'logic.dart';
 import 'main.dart' show AccountButton, platform, shownTab;
 import 'month_bar.dart';
 import 'receipt.dart';
+import 'spinner.dart';
 
 enum PurchaseSort {
   date('Date'),
@@ -72,10 +73,15 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
     super.dispose();
   }
 
-  int _loads = 0; // only the newest load shows, so a slow older one cannot show another month or profile
+  int _newest = 0; // only the newest load shows, so a slow older one cannot show another month or profile
+
+  Future<void> _refresh() {
+    askServerAgain();
+    return _load();
+  }
 
   Future<void> _load() async {
-    final load = ++_loads;
+    final load = ++_newest;
     watchProfile();
     if (_profile != profileId) {
       setState(() {
@@ -98,7 +104,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
       if (loadFailed(e) && mounted) _load();
       return;
     }
-    if (!mounted || load != _loads) return;
+    if (!mounted || load != _newest) return;
     setState(() {
       _purchases = p;
       _loaded = true;
@@ -132,21 +138,38 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
     );
     if (ok != true) return;
     await deletePurchases(selected.toList());
-    selected.clear();
+    _dropSelected();
+  }
+
+  /// Takes the selected purchases off the list at once, then loads it again.
+  void _dropSelected() {
+    if (!mounted) return;
+    setState(() {
+      _purchases = [
+        for (final p in _purchases)
+          if (!selected.contains(p.id)) p,
+      ];
+      selected.clear();
+    });
     _load();
   }
 
   Future<void> _moveSelected() async {
+    final moving = [
+      for (final p in _purchases)
+        if (selected.contains(p.id)) p,
+    ];
+    final messenger = ScaffoldMessenger.of(context);
     final others = [
-      for (final p in await profiles())
+      for (final p in await withSpinner(context, 'Loading profiles…', profiles))
         if (p.id != profileId) p,
     ];
     if (!mounted) return;
     if (others.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('There are no other profiles.')));
+      messenger.showSnackBar(const SnackBar(content: Text('There are no other profiles.')));
       return;
     }
-    final n = selected.length;
+    final n = moving.length;
     final to = await showDialog<String>(
       context: context,
       builder: (context) => SimpleDialog(
@@ -162,13 +185,15 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
         ],
       ),
     );
-    if (to == null) return;
-    await movePurchases([
-      for (final p in _purchases)
-        if (selected.contains(p.id)) p,
-    ], to);
-    selected.clear();
-    _load();
+    if (to == null || !mounted) return;
+    try {
+      await withSpinner(context, 'Moving…', () => movePurchases(moving, to));
+    } catch (e) {
+      debugPrint('Move failed: $e');
+      messenger.showSnackBar(const SnackBar(content: Text('Could not move the purchases. Try again.')));
+      return;
+    }
+    _dropSelected();
   }
 
   @override
@@ -254,7 +279,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
           children: [
             Expanded(
               child: RefreshIndicator(
-                onRefresh: _load,
+                onRefresh: _refresh,
                 child: shown.isEmpty
                     // Scrollable, so that a pull still refreshes. The message stays in the center.
                     ? LayoutBuilder(
@@ -283,6 +308,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                                       : 'No purchases in ${formatMonth(_month)}.',
                                   style: Theme.of(context).textTheme.titleMedium,
                                 ),
+                                if (_loaded && showsCopy) const Text('Connect to the internet to see all.'),
                               ],
                             ),
                           ),
@@ -428,6 +454,7 @@ class _PurchaseFormState extends State<PurchaseForm> {
   // The last loaded lookups show at once. _loadLookups then reloads them.
   Map<String, Vendor> _vendors = lastVendors;
   List<Category> _categories = lastCategories;
+  bool _loaded = false;
 
   @override
   void initState() {
@@ -459,9 +486,18 @@ class _PurchaseFormState extends State<PurchaseForm> {
         ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
 
   Future<void> _loadLookups() async {
-    final (v, c) = (await vendors(), await categories());
+    final Map<String, Vendor> v;
+    final List<Category> c;
+    try {
+      (v, c) = (await vendors(), await categories());
+    } catch (e) {
+      loadFailed(e);
+      if (mounted) setState(() => _loaded = true); // ends the spinner
+      return;
+    }
     if (!mounted) return;
     setState(() {
+      _loaded = true;
       _vendors = v;
       _categories = c;
       if (!_nameEdited) _displayName.text = _nameSuggestion() ?? '';
@@ -474,7 +510,7 @@ class _PurchaseFormState extends State<PurchaseForm> {
   Future<void> _scan() async {
     final List? raw;
     try {
-      raw = await platform.invokeMethod<List>('scanReceipt');
+      raw = await withSpinner(context, 'Scanning…', () => platform.invokeMethod<List>('scanReceipt'));
     } on PlatformException catch (e) {
       if (mounted) _tell('Could not scan the receipt: ${e.message}');
       return;
@@ -502,9 +538,9 @@ class _PurchaseFormState extends State<PurchaseForm> {
     if (name == null || name.isEmpty) return;
     final existing = _categories.where((x) => x.name.toLowerCase() == name.toLowerCase()).firstOrNull;
     final id = existing?.id ?? await addCategory(name);
-    final c = await categories();
+    if (!mounted) return;
     setState(() {
-      _categories = c;
+      if (existing == null) _categories = [..._categories, (id: id, name: name, budgetCents: null)];
       _picked = id;
     });
   }
@@ -625,6 +661,7 @@ class _PurchaseFormState extends State<PurchaseForm> {
               spacing: 8,
               runSpacing: 8,
               children: [
+                if (_categories.isEmpty && !_loaded) const SmallSpinner(),
                 for (final c in _categories)
                   ChoiceChip(
                     label: Text(c.name),

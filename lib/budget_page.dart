@@ -49,10 +49,15 @@ class _BudgetPageState extends State<BudgetPage> {
     super.dispose();
   }
 
-  int _loads = 0; // only the newest load shows, so a slow older one cannot show another month or profile
+  int _newest = 0; // only the newest load shows, so a slow older one cannot show another month or profile
+
+  Future<void> _refresh() {
+    askServerAgain();
+    return _load();
+  }
 
   Future<void> _load() async {
-    final load = ++_loads;
+    final load = ++_newest;
     watchProfile();
     if (_profile != profileId) {
       setState(() {
@@ -76,7 +81,7 @@ class _BudgetPageState extends State<BudgetPage> {
       if (loadFailed(e) && mounted) _load();
       return;
     }
-    if (!mounted || load != _loads) return;
+    if (!mounted || load != _newest) return;
     setState(() {
       _categories = c;
       _totals = t;
@@ -132,8 +137,11 @@ class _BudgetPageState extends State<BudgetPage> {
       context,
       _month,
       (m, year) {
-        _month = m;
-        _wholeYear = year;
+        setState(() {
+          _month = m;
+          _wholeYear = year;
+          _loaded = false;
+        });
         _load();
       },
       wholeYear: _wholeYear,
@@ -145,11 +153,18 @@ class _BudgetPageState extends State<BudgetPage> {
       body: !_loaded
           // Pull down to try again if the load failed.
           ? RefreshIndicator(
-              onRefresh: _load,
-              child: ListView(children: const [ListTile(title: Text('Loading budget…'))]),
+              onRefresh: _refresh,
+              child: ListView(
+                children: const [
+                  Padding(
+                    padding: EdgeInsets.only(top: 160),
+                    child: Center(child: CircularProgressIndicator()),
+                  ),
+                ],
+              ),
             )
           : RefreshIndicator(
-              onRefresh: _load,
+              onRefresh: _refresh,
               child: ListView(
                 children: [
                   ListTile(

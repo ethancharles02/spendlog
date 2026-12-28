@@ -11,6 +11,7 @@ import 'listen_page.dart';
 import 'logic.dart';
 import 'main.dart' show Avatar, InfoButton, openPrivacyPolicy, platform, pushPage, signInWithGoogle;
 import 'purchases_page.dart' show askText, PurchasesPage;
+import 'spinner.dart';
 
 /// The profile on screen, sharing, and settings. Each settings entry opens its own page.
 /// Opens [page] in a pull-up sheet over most of the screen.
@@ -127,7 +128,7 @@ class ProfilePage extends StatefulWidget {
 }
 
 class _ProfilePageState extends State<ProfilePage> {
-  String? _busy; // 'syncing', 'reloading' or 'deleting' while the sync status shows a spinner
+  String? _busy; // 'syncing' or 'reloading' while the sync status shows a spinner
   List<Profile> _profiles = lastProfiles;
   List<Invite> _invites = [];
   List<Invite> _sent = [];
@@ -148,7 +149,8 @@ class _ProfilePageState extends State<ProfilePage> {
 
   String _profileName(String id) {
     final p = _profiles.where((p) => p.id == id).firstOrNull;
-    if (id == me || p == null) return 'Your profile';
+    if (id == me) return 'Your profile';
+    if (p == null) return 'Loading…';
     return p.name.trim().isEmpty ? 'Shared profile' : "${p.name}'s profile";
   }
 
@@ -157,6 +159,15 @@ class _ProfilePageState extends State<ProfilePage> {
       Avatar(photo: p.id == me ? FirebaseAuth.instance.currentUser?.photoURL : null, name: p.name);
 
   Future<void> _pickProfile() async {
+    if (_profiles.isEmpty) {
+      try {
+        _profiles = await withSpinner(context, 'Loading profiles…', profiles);
+      } catch (e) {
+        loadFailed(e);
+        return;
+      }
+      if (!mounted) return;
+    }
     final id = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
@@ -193,32 +204,33 @@ class _ProfilePageState extends State<ProfilePage> {
     if (picked == null || !mounted) return;
     if (picked.contains('account')) return _deleteAccount();
     final messenger = ScaffoldMessenger.of(context);
-    setState(() => _busy = 'deleting');
     try {
-      await deleteData({for (final k in picked) DataPart.values.byName(k)});
+      await withSpinner(context, 'Deleting…', () => deleteData({for (final k in picked) DataPart.values.byName(k)}));
       if (mounted) Navigator.of(context).popUntil((r) => r.isFirst);
     } catch (e) {
       debugPrint('Delete data failed: $e');
       messenger.showSnackBar(
         const SnackBar(content: Text('Could not delete the data. Connect to the internet and try again.')),
       );
-    } finally {
-      if (mounted) setState(() => _busy = null);
     }
   }
 
   Future<void> _deleteAccount() async {
     final messenger = ScaffoldMessenger.of(context);
     final user = FirebaseAuth.instance.currentUser!;
+    var dataGone = false;
     try {
       // Firebase deletes an account only after a recent sign-in.
-      final account = await GoogleSignIn.instance.authenticate();
-      await user.reauthenticateWithCredential(GoogleAuthProvider.credential(idToken: account.authentication.idToken));
-      setState(() => _busy = 'deleting');
-      await deleteAccountData();
-      await clearForSignOut();
-      await user.delete();
-      await GoogleSignIn.instance.signOut();
+      final account = await withSpinner(context, 'Opening Google…', GoogleSignIn.instance.authenticate);
+      if (!mounted) return;
+      await withSpinner(context, 'Deleting…', () async {
+        await user.reauthenticateWithCredential(GoogleAuthProvider.credential(idToken: account.authentication.idToken));
+        await deleteAccountData();
+        dataGone = true;
+        await clearForSignOut();
+        await user.delete();
+        await _googleSignOut();
+      });
     } on GoogleSignInException catch (e) {
       if (e.code != GoogleSignInExceptionCode.canceled) {
         messenger.showSnackBar(SnackBar(content: Text('Could not delete the data: ${e.description ?? e.code.name}')));
@@ -227,7 +239,9 @@ class _ProfilePageState extends State<ProfilePage> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            e.code == 'user-mismatch'
+            dataGone
+                ? 'Your data is deleted, but not your sign-in. Try again.'
+                : e.code == 'user-mismatch'
                 ? 'Choose the Google account that you signed in with.'
                 : 'Could not delete the data: ${e.message ?? e.code}',
           ),
@@ -238,9 +252,6 @@ class _ProfilePageState extends State<ProfilePage> {
       messenger.showSnackBar(
         const SnackBar(content: Text('Could not delete the data. Connect to the internet and try again.')),
       );
-    } finally {
-      // After a deletion, the menu closes and has no user to show.
-      if (mounted && FirebaseAuth.instance.currentUser != null) setState(() => _busy = null);
     }
   }
 
@@ -257,11 +268,28 @@ class _ProfilePageState extends State<ProfilePage> {
           ],
         ),
       );
-      if (ok != true) return;
+      if (ok != true || !mounted) return;
     }
-    await clearForSignOut();
-    await GoogleSignIn.instance.signOut();
-    await FirebaseAuth.instance.signOut();
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await withSpinner(context, 'Signing out…', () async {
+        await clearForSignOut();
+        await _googleSignOut();
+        await FirebaseAuth.instance.signOut();
+      });
+    } catch (e) {
+      debugPrint('Sign-out failed: $e');
+      messenger.showSnackBar(const SnackBar(content: Text('Could not sign out. Try again.')));
+    }
+  }
+
+  /// Forgets the picked Google account. An error here must not stop the Spendlog sign-out.
+  Future<void> _googleSignOut() async {
+    try {
+      await GoogleSignIn.instance.signOut();
+    } catch (e) {
+      debugPrint('Google sign-out failed: $e');
+    }
   }
 
   Future<void> _syncNow() => _showBusy('syncing', syncNow);
@@ -284,6 +312,7 @@ class _ProfilePageState extends State<ProfilePage> {
     if (error != null && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
   }
 
+  /// Shows no spinner: the menu works at once, and only new invites or shared profiles can appear later.
   Future<void> _load() async {
     if (isLocal) return; // no profiles or invites without an account
     final (List<Profile>, List<Invite>, List<Invite>, Map<String, String>) r;
@@ -329,8 +358,13 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _accept(Invite i) async {
-    if (!await acceptInvite(i) && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Could not accept. Are you online?')));
+    final joined = await withSpinner(context, 'Joining…', () => acceptInvite(i));
+    if (joined != true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(joined == null ? 'No answer yet. You join when the phone is online.' : 'Could not accept.'),
+        ),
+      );
     }
     _load();
   }
@@ -378,7 +412,7 @@ class _ProfilePageState extends State<ProfilePage> {
                   'Signed out, your data stays on this phone. Sign in to save it to your account, use it on '
                   'other phones, and share it. The purchases on this phone then go to your account.',
                 ),
-                onTap: signInWithGoogle,
+                onTap: () => withSpinner(context, 'Signing in…', signInWithGoogle),
               )
             else
               ValueListenableBuilder(
@@ -402,10 +436,7 @@ class _ProfilePageState extends State<ProfilePage> {
                       ? null
                       : const Text('They go to the cloud when the phone is online'),
                   trailing: _busy != null
-                      ? const Padding(
-                          padding: EdgeInsets.all(12),
-                          child: SizedBox.square(dimension: 24, child: CircularProgressIndicator(strokeWidth: 2)),
-                        )
+                      ? const Padding(padding: EdgeInsets.all(12), child: SmallSpinner())
                       : IconButton(tooltip: 'Sync now', icon: const Icon(Icons.sync), onPressed: _syncNow),
                 ),
               ),
@@ -496,13 +527,14 @@ class _ProfilePageState extends State<ProfilePage> {
               ListTile(
                 leading: const Icon(Icons.cloud_sync_outlined),
                 title: const Text('Reload data from the cloud'),
-                onTap: _reload,
+                trailing: _busy == 'reloading' ? const SmallSpinner() : null, // the sync status can be off the screen
+                onTap: _busy != null ? null : _reload,
               ),
               ListTile(
                 leading: const Icon(Icons.logout),
                 title: const Text('Sign out'),
                 subtitle: Text(myEmail),
-                onTap: _signOut,
+                onTap: _busy != null ? null : _signOut,
               ),
             ],
             ListTile(
@@ -566,6 +598,7 @@ class BudgetSettingsPage extends StatefulWidget {
 class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
   List<Category> _categories = [];
   List<Income> _incomes = [];
+  bool _loaded = false;
 
   @override
   void initState() {
@@ -574,9 +607,18 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
   }
 
   Future<void> _load() async {
-    final (c, i) = (await categories(), await incomes());
+    final List<Category> c;
+    final List<Income> i;
+    try {
+      (c, i) = (await categories(), await incomes());
+    } catch (e) {
+      if (loadFailed(e) && mounted) return _load();
+      if (mounted) setState(() => _loaded = true); // ends the spinner
+      return;
+    }
     if (!mounted) return;
     setState(() {
+      _loaded = true;
       _categories = c;
       _incomes = [
         for (final x in i)
@@ -603,7 +645,12 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
     );
     if (text == null) return;
     final value = double.tryParse(text.replaceAll(RegExp(r'[$,\s]'), ''));
-    await setDefaultBudget(c.id, value == null || value <= 0 ? null : (value * 100).round());
+    if (!mounted) return;
+    await withSpinner(
+      context,
+      'Saving…',
+      () => setDefaultBudget(c.id, value == null || value <= 0 ? null : (value * 100).round()),
+    );
     _load();
   }
 
@@ -624,42 +671,48 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
           ),
         ],
       ),
-      body: ListView(
-        children: [
-          ListTile(
-            title: Text(
-              '${signedDollars(income - budget)} per month',
-              style: text.titleLarge?.copyWith(color: netColor(context, income - budget)),
-            ),
-            subtitle: Text.rich(
-              TextSpan(
-                children: [
-                  TextSpan(
-                    text: '${signedDollars(12 * (income - budget))} per year\n',
-                    style: TextStyle(color: netColor(context, income - budget)),
+      body: !_loaded
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              children: [
+                ListTile(
+                  title: Text(
+                    '${signedDollars(income - budget)} per month',
+                    style: text.titleLarge?.copyWith(color: netColor(context, income - budget)),
                   ),
-                  TextSpan(text: '${dollars(income)} income minus ${dollars(budget)} budgeted each month'),
-                ],
-              ),
+                  subtitle: Text.rich(
+                    TextSpan(
+                      children: [
+                        TextSpan(
+                          text: '${signedDollars(12 * (income - budget))} per year\n',
+                          style: TextStyle(color: netColor(context, income - budget)),
+                        ),
+                        TextSpan(text: '${dollars(income)} income minus ${dollars(budget)} budgeted each month'),
+                      ],
+                    ),
+                  ),
+                ),
+                const Divider(),
+                ListTile(
+                  title: Text('Monthly income', style: heading),
+                  trailing: IconButton(
+                    tooltip: 'Add monthly income',
+                    icon: const Icon(Icons.add),
+                    onPressed: _addIncome,
+                  ),
+                ),
+                for (final i in _incomes) incomeTile(context, i, _load),
+                if (_incomes.isEmpty) const ListTile(title: Text('None. Tap + to add one.')),
+                const Divider(),
+                ListTile(title: Text('Category budgets', style: heading)),
+                for (final c in _categories)
+                  ListTile(
+                    title: Text(c.name),
+                    trailing: Text(c.budgetCents == null ? 'None' : dollars(c.budgetCents!)),
+                    onTap: () => _editBudget(c),
+                  ),
+              ],
             ),
-          ),
-          const Divider(),
-          ListTile(
-            title: Text('Monthly income', style: heading),
-            trailing: IconButton(tooltip: 'Add monthly income', icon: const Icon(Icons.add), onPressed: _addIncome),
-          ),
-          for (final i in _incomes) incomeTile(context, i, _load),
-          if (_incomes.isEmpty) const ListTile(title: Text('None. Tap + to add one.')),
-          const Divider(),
-          ListTile(title: Text('Category budgets', style: heading)),
-          for (final c in _categories)
-            ListTile(
-              title: Text(c.name),
-              trailing: Text(c.budgetCents == null ? 'None' : dollars(c.budgetCents!)),
-              onTap: () => _editBudget(c),
-            ),
-        ],
-      ),
     );
   }
 }
@@ -674,6 +727,7 @@ class CategoriesPage extends StatefulWidget {
 
 class _CategoriesPageState extends State<CategoriesPage> {
   List<Category> _categories = [];
+  bool _loaded = false;
 
   @override
   void initState() {
@@ -682,9 +736,37 @@ class _CategoriesPageState extends State<CategoriesPage> {
   }
 
   Future<void> _load() async {
-    final c = await categories();
+    final List<Category> c;
+    try {
+      c = await categories();
+    } catch (e) {
+      if (loadFailed(e) && mounted) return _load();
+      if (mounted) setState(() => _loaded = true); // ends the spinner
+      return;
+    }
     if (!mounted) return;
-    setState(() => _categories = c);
+    setState(() {
+      _loaded = true;
+      _categories = c;
+    });
+  }
+
+  /// Shows a change at once, without waiting for the server.
+  void _show(Iterable<Category> list) {
+    if (!mounted) return;
+    setState(() => _categories = [...list]..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase())));
+  }
+
+  /// Takes [c] off the list at once and moves its purchases to [replacement]. Puts it back if the server does not answer.
+  Future<void> _remove(Category c, int? replacement, String action) async {
+    final messenger = ScaffoldMessenger.of(context); // the message must also show after the page closes
+    _show(_categories.where((x) => x.id != c.id));
+    try {
+      await deleteCategory(c.id, replacement);
+    } catch (_) {
+      _show([..._categories, c]);
+      messenger.showSnackBar(SnackBar(content: Text('Connect to the internet to $action.')));
+    }
   }
 
   /// Asks for a new category name. Returns null when cancelled, empty, or already used.
@@ -701,12 +783,12 @@ class _CategoriesPageState extends State<CategoriesPage> {
   Future<void> _add() async {
     final name = await _askName('New category');
     if (name == null) return;
-    await addCategory(name);
-    _load();
+    final id = await addCategory(name);
+    _show([..._categories, (id: id, name: name, budgetCents: null)]);
   }
 
   Future<void> _rename(Category c) async {
-    final count = await purchaseCount(c.id);
+    final count = await withSpinner(context, 'Counting purchases…', () => purchaseCount(c.id));
     if (!mounted) return;
     final purchases = '$count ${count == 1 ? 'purchase' : 'purchases'}';
     final name = (await askText(context, 'Rename ${c.name}', c.name, hint: 'This changes $purchases'))?.trim();
@@ -714,7 +796,9 @@ class _CategoriesPageState extends State<CategoriesPage> {
     final other = _categories.where((x) => x.id != c.id && x.name.toLowerCase() == name.toLowerCase()).firstOrNull;
     if (other == null) {
       await renameCategory(c.id, name);
-      return _load();
+      return _show([
+        for (final x in _categories) x.id == c.id ? (id: x.id, name: name, budgetCents: x.budgetCents) : x,
+      ]);
     }
     final merge = await showDialog<bool>(
       context: context,
@@ -729,19 +813,13 @@ class _CategoriesPageState extends State<CategoriesPage> {
         ],
       ),
     );
-    if (merge != true) return;
-    try {
-      await deleteCategory(c.id, other.id); // moves its purchases and vendors to the other category
-    } catch (_) {
-      return _say('Connect to the internet to merge categories.');
-    }
-    _load();
+    if (merge == true) await _remove(c, other.id, 'merge categories');
   }
 
   Future<void> _delete(Category c) async {
     final int count;
     try {
-      count = await serverPurchaseCount(c.id);
+      count = await withSpinner(context, 'Counting purchases…', () => serverPurchaseCount(c.id));
     } catch (_) {
       return _say('Connect to the internet to delete a category.');
     }
@@ -786,14 +864,10 @@ class _CategoriesPageState extends State<CategoriesPage> {
     if (choice == null || !mounted) return;
     if (choice.id == c.id) {
       await pushPage(context, PurchasesPage(only: (title: c.name, load: () => categoryPurchases(c.id))));
+      if (!mounted) return;
       return _delete(c); // Asks again with the purchases that are left.
     }
-    try {
-      await deleteCategory(c.id, choice.id);
-    } catch (_) {
-      return _say('Connect to the internet to delete a category.');
-    }
-    _load();
+    await _remove(c, choice.id, 'delete a category');
   }
 
   void _say(String text) {
@@ -809,30 +883,32 @@ class _CategoriesPageState extends State<CategoriesPage> {
         onPressed: _add,
         child: const Icon(Icons.add),
       ),
-      body: ListView(
-        padding: const EdgeInsets.only(bottom: 88),
-        children: [
-          for (final c in _categories)
-            ListTile(
-              title: Text(c.name),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    tooltip: 'Rename ${c.name}',
-                    icon: const Icon(Icons.edit_outlined),
-                    onPressed: () => _rename(c),
+      body: !_loaded
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.only(bottom: 88),
+              children: [
+                for (final c in _categories)
+                  ListTile(
+                    title: Text(c.name),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'Rename ${c.name}',
+                          icon: const Icon(Icons.edit_outlined),
+                          onPressed: () => _rename(c),
+                        ),
+                        IconButton(
+                          tooltip: 'Delete ${c.name}',
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () => _delete(c),
+                        ),
+                      ],
+                    ),
                   ),
-                  IconButton(
-                    tooltip: 'Delete ${c.name}',
-                    icon: const Icon(Icons.delete_outline),
-                    onPressed: () => _delete(c),
-                  ),
-                ],
-              ),
+              ],
             ),
-        ],
-      ),
     );
   }
 }

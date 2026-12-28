@@ -11,6 +11,7 @@ import 'db.dart';
 import 'firebase_options.dart';
 import 'profile_page.dart';
 import 'purchases_page.dart';
+import 'spinner.dart';
 
 /// Calls into MainActivity.kt.
 const platform = MethodChannel('platform');
@@ -19,7 +20,7 @@ const platform = MethodChannel('platform');
 final shownTab = ValueNotifier(0);
 
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+  WidgetsFlutterBinding.ensureInitialized().addObserver(SpinnerBlocksBack());
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   await GoogleSignIn.instance.initialize(); // reads the web client id from google-services.json
   await openDb();
@@ -128,8 +129,11 @@ class _SignInPageState extends State<SignInPage> {
 
   Future<void> _signIn() async {
     setState(() => _busy = true);
-    await signInWithGoogle();
-    if (mounted) setState(() => _busy = false);
+    try {
+      await signInWithGoogle();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   /// The button as Google's branding guidelines describe it: the "G" logo and the colors of the theme.

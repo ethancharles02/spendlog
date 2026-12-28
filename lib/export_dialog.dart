@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'db.dart';
 import 'logic.dart';
 import 'main.dart' show platform;
+import 'spinner.dart';
 
 const _offAtFirst = {'time', 'source'};
 
@@ -18,8 +19,15 @@ Future<void> exportCsv(BuildContext context) async {
   final (start, end) = (setup.range.start, setup.range.end);
   String? message;
   try {
-    final list = await purchases(start, DateTime(end.year, end.month, end.day + 1), server: true);
-    final (v, c) = (await vendors(), await categories());
+    final (list, v, c) = await withSpinner(
+      context,
+      'Exporting…',
+      () async => (
+        await purchases(start, DateTime(end.year, end.month, end.day + 1), server: true),
+        await vendors(),
+        await categories(),
+      ),
+    );
     list.sort((a, b) => a.time.compareTo(b.time));
     final csv = toCsv([
       if (setup.header) [for (final k in setup.columns) purchaseColumns[k]],
@@ -115,7 +123,11 @@ class _ExportDialogState extends State<_ExportDialog> {
       initialEntryMode: DatePickerEntryMode.input,
     );
     if (range == null) return;
-    setState(() => _range = range);
+    setState(() {
+      _range = range;
+      _loaded = false;
+      _example = null;
+    });
     _loadExample();
   }
 
