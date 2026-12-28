@@ -33,7 +33,8 @@ service cloud.firestore {
       allow delete: if signedIn() && request.auth.uid == pid;
 
       match /{collection}/{doc} {
-        allow read, write: if signedIn() && (request.auth.uid == pid
+        allow read, write: if collection in ['purchases', 'categories', 'vendors', 'monthBudgets', 'incomes']
+          && signedIn() && (request.auth.uid == pid
           || request.auth.uid in get(/databases/$(database)/documents/profiles/$(pid)).data.members);
       }
     }

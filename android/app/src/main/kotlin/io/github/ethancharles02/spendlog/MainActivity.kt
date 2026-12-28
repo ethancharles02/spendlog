@@ -147,7 +147,14 @@ class MainActivity : FlutterActivity() {
                         .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
                         .build()
                     GmsDocumentScanning.getClient(options).getStartScanIntent(this)
-                        .addOnSuccessListener { startIntentSenderForResult(it, SCAN, null, 0, 0, 0) }
+                        .addOnSuccessListener {
+                            try {
+                                startIntentSenderForResult(it, SCAN, null, 0, 0, 0)
+                            } catch (e: Exception) {
+                                pendingScan = null
+                                result.error("scan_failed", e.message, null)
+                            }
+                        }
                         .addOnFailureListener {
                             pendingScan = null
                             result.error("scan_failed", it.message, null)

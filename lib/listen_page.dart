@@ -164,8 +164,8 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
           InfoButton(
             'The app logs a purchase when a notification of these apps matches one of its patterns. '
             'An app without patterns logs the first dollar amount of each notification.\n\n'
-            'Google Play terms do not permit apps to read text messages through notifications, '
-            'so text messaging apps are not in the list.',
+            'Spendlog never reads text messaging apps, so they are not in the list. '
+            'The apps that you add are saved to your account.',
           ),
         ],
       ),

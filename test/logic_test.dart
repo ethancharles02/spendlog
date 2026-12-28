@@ -191,4 +191,62 @@ void csvTests() {
     final again = matchBank(bank, purchases, skip: (b, i) => b.description == 'REFUND' && i == 2);
     expect(again.unmatched.map((b) => b.description), contains('REFUND'));
   });
+
+  test('importRows reads an export and skips rows without a date or amount', () {
+    final rows = parseCsv(
+      'Date,Name,Vendor,Category,Amount,Note,Resolved\n'
+      '2026-03-05,Game Shop,PAYPAL *GAME SHOP,Fun,12.34,"a gift, wrapped",true\n'
+      '2026-03-06,Refund,,,-5.00,,no\n'
+      'total,,,,7.34,,\n',
+    );
+    final cols = guessImportColumns(rows.first);
+    expect(cols, {'date': 0, 'name': 1, 'vendor': 2, 'category': 3, 'amount': 4, 'note': 5, 'resolved': 6});
+    final r = importRows(rows.sublist(1), cols);
+    expect(r.length, 2);
+    expect(
+      (r[0].time, r[0].cents, r[0].vendor, r[0].note, r[0].resolved),
+      (DateTime(2026, 3, 5, 12), 1234, 'PAYPAL *GAME SHOP', 'a gift, wrapped', true),
+    );
+    expect(
+      (r[1].cents, r[1].vendor, r[1].category, r[1].resolved, r[1].source),
+      (-500, 'Refund', null, false, 'manual'),
+    );
+  });
+
+  test('alreadyLogged matches each logged purchase to one row', () {
+    ImportRow row(int cents) => (
+      time: DateTime(2026, 8, 5, 12),
+      cents: cents,
+      name: 'Burger Stand',
+      vendor: 'Burger Stand',
+      category: null,
+      note: null,
+      resolved: false,
+      source: 'manual',
+    );
+    final log = [(time: DateTime(2026, 8, 5, 9), cents: 200, vendor: 'BURGER STAND', name: null)];
+    expect(alreadyLogged([row(200), row(200), row(180)], log), {0});
+  });
+
+  test('importTable finds the header row, or none', () {
+    // The last column is mostly empty, which used to make the first purchase the header.
+    final noted = importTable(parseCsv('Date,Amount,Note\n2026-01-02,1.00,\n2026-01-03,2.00,\n2026-01-04,3.00,hi\n'));
+    expect(noted.header, ['Date', 'Amount', 'Note']);
+    expect(noted.data.length, 3);
+    final bare = importTable(parseCsv('2026-01-02,Cafe,1.00\n2026-01-03,Cafe,2.00\n'));
+    expect(bare.header, ['', '', '']);
+    expect(bare.data.length, 2);
+  });
+
+  test('alreadyLogged also matches the display name of a logged purchase', () {
+    final row = importRows(parseCsv('Date,Name,Amount\n2026-01-02,Corner Cafe,4.50\n'), {
+      'date': 0,
+      'name': 1,
+      'amount': 2,
+    });
+    final log = [
+      (time: DateTime(2026, 1, 2, 8), cents: 450, vendor: 'CORNER CAFE #12 SPRINGFIELD', name: 'Corner Cafe'),
+    ];
+    expect(alreadyLogged(row, log), {0});
+  });
 }

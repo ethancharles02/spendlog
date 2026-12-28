@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:spendlog/db.dart';
+import 'package:spendlog/logic.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Lets queued writes and the file saves after them finish.
@@ -215,5 +216,35 @@ void main() {
     await startLocal(); // the file has the deletions too
     expect((await purchases(DateTime(2026, 12), DateTime(2027))).length, 1);
     expect(await categories(), isEmpty);
+  });
+
+  test('an import adds purchases, new categories and vendor names', () async {
+    await startLocal();
+    final rows = importRows(
+      parseCsv(
+        'Date,Name,Vendor,Category,Amount\n2026-02-02,Game Shop,PAYPAL *GAME SHOP,Entertainment,12.34\n'
+        '2026-02-03,Rent,ACME APTS,Housing,1000.00\n',
+      ).sublist(1),
+      {'date': 0, 'name': 1, 'vendor': 2, 'category': 3, 'amount': 4},
+    );
+    await importPurchases(rows);
+    await settle();
+    final p = await purchases(DateTime(2026, 2), DateTime(2026, 3));
+    final names = {for (final c in await categories()) c.id: c.name};
+    expect({for (final x in p) names[x.categoryId]}, {'Entertainment', 'Housing'});
+    expect((await categories()).length, 10); // the 9 first ones and Housing
+    expect((await vendors())[vendorKey('PAYPAL *GAME SHOP')]?.displayName, 'Game Shop');
+
+    // A second import does not change what a vendor already remembers.
+    await importPurchases(
+      importRows(parseCsv('Date,Name,Vendor,Amount\n2026-02-09,Other Name,PAYPAL *GAME SHOP,5.00\n').sublist(1), {
+        'date': 0,
+        'name': 1,
+        'vendor': 2,
+        'amount': 3,
+      }),
+    );
+    await settle();
+    expect((await vendors())[vendorKey('PAYPAL *GAME SHOP')]?.displayName, 'Game Shop');
   });
 }

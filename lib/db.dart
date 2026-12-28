@@ -247,12 +247,14 @@ Future<void> _saveListening() async {
 /// At sign-in, the account's listen settings replace the phone's. The first time on this phone, the two merge,
 /// so that a phone with only the default app does not replace the apps of another phone.
 Future<void> _loadListening() async {
+  final uid = me;
   final DocumentSnapshot<Map<String, dynamic>> d;
   try {
     d = await _user.get(_server).timeout(const Duration(seconds: 10));
   } catch (_) {
     return; // offline: the next start tries again
   }
+  if (me != uid) return; // signed out meanwhile: the rules must not go to the next account
   final l = d.data()?['listening'] as Map?;
   final first = await metaValue('listening_synced') != 1;
   if (l != null) {
@@ -306,6 +308,10 @@ Future<void> _setPref(String key, String value) =>
 /// The CSV export setup of this phone, as JSON. It is not sent to the cloud.
 Future<String?> exportSetup() => _pref('export_setup');
 Future<void> setExportSetup(String json) => _setPref('export_setup', json);
+
+/// The import columns chosen for files with this [header], as JSON.
+Future<String?> importColumns(List<String> header) => _pref('import_columns ${header.join(',')}');
+Future<void> setImportColumns(List<String> header, String json) => _setPref('import_columns ${header.join(',')}', json);
 
 /// True after the user chose to use the app without an account. After sign-out, the app asks again.
 final skippedSignIn = ValueNotifier(false);
@@ -448,6 +454,9 @@ Future<void> clearForSignOut() async {
     await t.delete('listen_apps');
     await t.delete('meta', where: "key IN ('listening_off', 'listening_synced')");
     await _seedListening(t);
+    // Column choices are saved by the header text of a file.
+    await t.delete('prefs', where: "key LIKE 'import_columns %'");
+    await t.delete('csv_mappings');
   });
   lastVendors = {};
   lastCategories = [];
@@ -840,6 +849,44 @@ Future<void> savePurchase({
     // A vendor without letters ("76", "#12") has an empty key, which would be shared by all such vendors.
     if (key.isNotEmpty) (b) => b.set(_col('vendors').doc(key), {'displayName': displayName, 'categoryId': categoryId}),
   ]);
+}
+
+/// Adds imported purchases to the selected profile. A category goes to the category of the same name,
+/// which is added when missing. A vendor that the profile does not know yet gets the name and category.
+Future<void> importPurchases(List<ImportRow> rows) async {
+  final ids = {for (final c in await categories()) c.name.toLowerCase(): c.id};
+  final known = (await vendors()).keys.toSet();
+  final ops = <void Function(WriteBatch)>[];
+  final newVendors = <String, Map<String, Object?>>{};
+  for (final r in [...rows]..sort((a, b) => a.time.compareTo(b.time))) {
+    final name = r.category;
+    if (name != null && !ids.containsKey(name.toLowerCase())) {
+      final id = ids[name.toLowerCase()] = _newId();
+      ops.add((b) => b.set(_col('categories').doc('$id'), {'name': name, 'budgetCents': null}));
+    }
+    final categoryId = name == null ? null : ids[name.toLowerCase()];
+    ops.add(
+      (b) => b.set(_col('purchases').doc('${_newId()}'), {
+        'cents': r.cents,
+        'vendor': r.vendor,
+        'time': r.time.millisecondsSinceEpoch,
+        'categoryId': categoryId,
+        'source': r.source,
+        'note': r.note,
+        'resolved': r.resolved,
+        'seen': true,
+      }),
+    );
+    // A vendor in several rows gets the name and category of the newest one.
+    final key = vendorKey(r.vendor);
+    if (key.isNotEmpty && !known.contains(key)) newVendors[key] = {'displayName': r.name, 'categoryId': categoryId};
+  }
+  for (final MapEntry(:key, :value) in newVendors.entries) {
+    ops.add((b) => b.set(_col('vendors').doc(key), value));
+  }
+  _send(ops);
+  lastCategories = [];
+  remoteChanges.value++; // the open pages load again
 }
 
 Future<void> markSeen(int id) async => _send([

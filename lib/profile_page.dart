@@ -5,6 +5,7 @@ import 'package:google_sign_in/google_sign_in.dart';
 
 import 'db.dart';
 import 'export_dialog.dart';
+import 'import_page.dart';
 import 'incomes_page.dart';
 import 'listen_page.dart';
 import 'logic.dart';
@@ -438,13 +439,20 @@ class _ProfilePageState extends State<ProfilePage> {
                 onTap: _pickProfile,
               ),
             ],
-            title(isLocal ? 'Settings' : 'Settings of this profile'),
+            title('Settings'),
             entry(Icons.category_outlined, 'Manage categories', const CategoriesPage()),
             entry(Icons.savings_outlined, 'Budgets and income', const BudgetSettingsPage()),
+            entry(Icons.notifications_active_outlined, 'Notification listening', const ListenAppsPage()),
+            title('Purchase data'),
             ListTile(
               leading: const Icon(Icons.file_download_outlined),
               title: const Text('Export to CSV'),
               onTap: () => exportCsv(context),
+            ),
+            ListTile(
+              leading: const Icon(Icons.file_upload_outlined),
+              title: const Text('Import from CSV'),
+              onTap: () => importCsv(context),
             ),
             if (!isLocal) ...[
               title('Sharing your profile'),
@@ -479,8 +487,6 @@ class _ProfilePageState extends State<ProfilePage> {
                   ),
                 ),
             ],
-            title('This phone'),
-            entry(Icons.notifications_active_outlined, 'Notification listening', const ListenAppsPage()),
             const Divider(),
             if (!isLocal) ...[
               ListTile(
@@ -677,11 +683,11 @@ class _CategoriesPageState extends State<CategoriesPage> {
     setState(() => _categories = c);
   }
 
-  /// Asks for a category name. Returns null when cancelled, empty, or already used by another category.
-  Future<String?> _askName(String title, [Category? current, String? hint]) async {
-    final name = (await askText(context, title, current?.name ?? '', hint: hint))?.trim();
-    if (name == null || name.isEmpty || name == current?.name) return null;
-    if (_categories.any((c) => c.id != current?.id && c.name.toLowerCase() == name.toLowerCase())) {
+  /// Asks for a new category name. Returns null when cancelled, empty, or already used.
+  Future<String?> _askName(String title) async {
+    final name = (await askText(context, title, ''))?.trim();
+    if (name == null || name.isEmpty) return null;
+    if (_categories.any((c) => c.name.toLowerCase() == name.toLowerCase())) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$name already exists.')));
       return null;
     }
@@ -698,9 +704,33 @@ class _CategoriesPageState extends State<CategoriesPage> {
   Future<void> _rename(Category c) async {
     final count = await purchaseCount(c.id);
     if (!mounted) return;
-    final name = await _askName('Rename ${c.name}', c, 'This changes $count ${count == 1 ? 'purchase' : 'purchases'}');
-    if (name == null) return;
-    await renameCategory(c.id, name);
+    final purchases = '$count ${count == 1 ? 'purchase' : 'purchases'}';
+    final name = (await askText(context, 'Rename ${c.name}', c.name, hint: 'This changes $purchases'))?.trim();
+    if (name == null || name.isEmpty || name == c.name || !mounted) return;
+    final other = _categories.where((x) => x.id != c.id && x.name.toLowerCase() == name.toLowerCase()).firstOrNull;
+    if (other == null) {
+      await renameCategory(c.id, name);
+      return _load();
+    }
+    final merge = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Merge ${c.name} into ${other.name}?'),
+        content: Text(
+          '$purchases ${count == 1 ? 'moves' : 'move'} to ${other.name}. ${c.name} and its budgets are deleted.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Merge')),
+        ],
+      ),
+    );
+    if (merge != true) return;
+    try {
+      await deleteCategory(c.id, other.id); // moves its purchases and vendors to the other category
+    } catch (_) {
+      return _say('Connect to the internet to merge categories.');
+    }
     _load();
   }
 

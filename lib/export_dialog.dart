@@ -6,17 +6,6 @@ import 'db.dart';
 import 'logic.dart';
 import 'main.dart' show platform;
 
-const _labels = {
-  'date': 'Date',
-  'name': 'Name',
-  'vendor': 'Vendor',
-  'category': 'Category',
-  'amount': 'Amount',
-  'note': 'Note',
-  'resolved': 'Resolved',
-  'time': 'Time',
-  'source': 'Source',
-};
 const _offAtFirst = {'time', 'source'};
 
 typedef _Setup = ({DateTimeRange range, List<String> columns, bool header});
@@ -47,7 +36,7 @@ Future<void> exportCsv(BuildContext context) async {
       _ => null,
     };
     final csv = toCsv([
-      if (setup.header) [for (final k in setup.columns) _labels[k]],
+      if (setup.header) [for (final k in setup.columns) purchaseColumns[k]],
       for (final p in list) [for (final k in setup.columns) cell(k, p)],
     ]);
     final saved = await platform.invokeMethod<bool>('saveTextFile', {
@@ -71,7 +60,7 @@ class _ExportDialog extends StatefulWidget {
 
 class _ExportDialogState extends State<_ExportDialog> {
   var _range = DateTimeRange(start: DateTime(DateTime.now().year), end: DateTime.now());
-  var _columns = [for (final k in _labels.keys) (k, !_offAtFirst.contains(k))];
+  var _columns = [for (final k in purchaseColumns.keys) (k, !_offAtFirst.contains(k))];
   var _header = true;
 
   @override
@@ -82,13 +71,13 @@ class _ExportDialogState extends State<_ExportDialog> {
       final s = jsonDecode(json) as Map<String, dynamic>;
       final saved = [
         for (final c in (s['columns'] as List).cast<String>())
-          if (_labels.containsKey(c.replaceFirst('-', ''))) (c.replaceFirst('-', ''), !c.startsWith('-')),
+          if (purchaseColumns.containsKey(c.replaceFirst('-', ''))) (c.replaceFirst('-', ''), !c.startsWith('-')),
       ];
       setState(() {
         // A column that a later version adds comes at the end, turned off.
         _columns = [
           ...saved,
-          for (final k in _labels.keys)
+          for (final k in purchaseColumns.keys)
             if (!saved.any((c) => c.$1 == k)) (k, false),
         ];
         _header = s['header'] as bool;
@@ -160,7 +149,7 @@ class _ExportDialogState extends State<_ExportDialog> {
                 key: ValueKey(k),
                 controlAffinity: ListTileControlAffinity.leading,
                 value: on,
-                title: Text(_labels[k]!),
+                title: Text(purchaseColumns[k]!),
                 secondary: ReorderableDragStartListener(index: i, child: const Icon(Icons.drag_handle)),
                 onChanged: (v) => setState(() => _columns[i] = (k, v!)),
               ),

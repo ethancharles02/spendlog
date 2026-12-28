@@ -1,3 +1,5 @@
+import 'dart:math';
+
 // Pure functions: notification parsing, vendor names, money and month helpers, bank CSV import and matching.
 
 // A minus right before or after the "$" marks a refund: "-$12.50", "−$12.50" or "$-12.50".
@@ -107,6 +109,108 @@ int periodIncome(List<Income> incomes, List<int> monthKeys) => incomes.fold(
 
 /// Month keys from [from] to [to], both included.
 List<int> monthRange(int from, int to) => [for (var m = from; m <= to; m = m % 100 == 12 ? m + 89 : m + 1) m];
+
+// Purchase CSV export and import.
+
+/// The columns of a purchase CSV file, with their header names.
+const purchaseColumns = {
+  'date': 'Date',
+  'name': 'Name',
+  'vendor': 'Vendor',
+  'category': 'Category',
+  'amount': 'Amount',
+  'note': 'Note',
+  'resolved': 'Resolved',
+  'time': 'Time',
+  'source': 'Source',
+};
+
+typedef ImportRow = ({
+  DateTime time,
+  int cents,
+  String name,
+  String vendor,
+  String? category,
+  String? note,
+  bool resolved,
+  String source,
+});
+
+/// The column of each field: a header with its export name, else a guess from the header names.
+Map<String, int> guessImportColumns(List<String> header) {
+  final h = [for (final s in header) s.trim().toLowerCase()];
+  final g = guessColumns(header);
+  return {
+    for (final MapEntry(key: f, value: label) in purchaseColumns.entries)
+      if (h.indexOf(label.toLowerCase()) case final i when i >= 0) f: i,
+  }..addAll({
+    if (g.date != null && !h.contains('date')) 'date': g.date!,
+    if (g.amount != null && !h.contains('amount')) 'amount': g.amount!,
+    if (g.description != null && !h.contains('name') && !h.contains('vendor')) 'name': g.description!,
+  });
+}
+
+/// The purchases in [data], read with the [columns] of each field. A row without a date or an amount is skipped.
+List<ImportRow> importRows(List<List<String>> data, Map<String, int> columns) => [
+  for (final r in data)
+    if ((parseDate(_cell(r, columns['date']) ?? ''), parseAmount(_cell(r, columns['amount']) ?? '')) case (
+      final DateTime day,
+      final int cents,
+    ))
+      if (cents != 0) _importRow(r, columns, day, cents),
+];
+
+String? _cell(List<String> r, int? i) => i != null && i < r.length && r[i].trim().isNotEmpty ? r[i].trim() : null;
+
+ImportRow _importRow(List<String> r, Map<String, int> c, DateTime day, int cents) {
+  String? at(String f) => _cell(r, c[f]);
+  final t = RegExp(r'^(\d{1,2}):(\d{2})').firstMatch(at('time') ?? '');
+  final name = at('name') ?? at('vendor') ?? 'Unknown';
+  return (
+    // Without a time, noon: then a time zone change does not move the purchase to another day.
+    time: DateTime(day.year, day.month, day.day, t == null ? 12 : int.parse(t[1]!), t == null ? 0 : int.parse(t[2]!)),
+    cents: cents,
+    name: name,
+    vendor: at('vendor') ?? name,
+    category: at('category'),
+    note: at('note'),
+    resolved: const {'true', 'yes', 'y', '1', 'x'}.contains(at('resolved')?.toLowerCase()),
+    source: switch (at('source')?.toLowerCase()) {
+      final s? when const {'card', 'manual', 'bank'}.contains(s) => s,
+      _ => 'manual',
+    },
+  );
+}
+
+/// The indexes of [rows] that are already in [log]: the same day and amount, and the same vendor or name.
+/// Each purchase in the log covers one row, so two equal purchases on one day stay two.
+Set<int> alreadyLogged(List<ImportRow> rows, List<({DateTime time, int cents, String vendor, String? name})> log) {
+  bool sameDay(DateTime a, DateTime b) => a.year == b.year && a.month == b.month && a.day == b.day;
+  final used = <int>{}, found = <int>{};
+  for (final (i, r) in rows.indexed) {
+    final keys = {vendorKey(r.vendor), vendorKey(r.name)}..remove('');
+    for (final (j, p) in log.indexed) {
+      if (used.contains(j) || p.cents != r.cents || !sameDay(p.time, r.time)) continue;
+      if (!keys.contains(vendorKey(p.vendor)) && !keys.contains(vendorKey(p.name ?? ''))) continue;
+      used.add(j);
+      found.add(i);
+      break;
+    }
+  }
+  return found;
+}
+
+/// The header row of a purchase file and its data rows. A file without a header row gets empty names.
+({List<String> header, List<List<String>> data}) importTable(List<List<String>> rows) {
+  final first = rows.first;
+  if (first.any((c) => parseDate(c) != null)) {
+    final width = rows.map((r) => r.length).reduce(max);
+    return (header: List.filled(width, ''), data: rows);
+  }
+  final cols = guessImportColumns(first);
+  final h = cols.containsKey('date') && cols.containsKey('amount') ? 0 : headerIndex(rows);
+  return (header: rows[h], data: rows.sublist(h + 1));
+}
 
 // Bank CSV import.
 
