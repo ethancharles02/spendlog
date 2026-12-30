@@ -16,18 +16,15 @@ import android.os.Looper
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
-import io.flutter.FlutterInjector
-import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
 
 class CardListener : NotificationListenerService() {
-    private var engine: FlutterEngine? = null // runs uploadInBackground() in main.dart
-    private var again = false // an alert came while the engine ran
-
     // Also saves the alerts that were posted while the listener was off. Alerts saved before are skipped.
-    override fun onListenerConnected() = activeNotifications.orEmpty().forEach(::onNotificationPosted)
+    override fun onListenerConnected() {
+        activeNotifications.orEmpty().forEach(::onNotificationPosted)
+        UploadJob.schedule(this, replace = false) // a restart of the phone deletes a job that waits for the internet
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) = dbThread.execute { save(sbn) }
 
@@ -60,43 +57,7 @@ class CardListener : NotificationListenerService() {
         }
         if (id != -1L) {
             updateNotice(this, alert = true)
-            Handler(Looper.getMainLooper()).post { upload() }
-        }
-    }
-
-    // Sends new purchases to the cloud without the app's screen, with the Dart code of the app.
-    private fun upload() {
-        if (engine != null) {
-            again = true
-            return
-        }
-        val loader = FlutterInjector.instance().flutterLoader()
-        loader.startInitialization(applicationContext)
-        loader.ensureInitializationComplete(applicationContext, null)
-        val e = FlutterEngine(applicationContext)
-        engine = e
-        MethodChannel(e.dartExecutor.binaryMessenger, "platform").setMethodCallHandler { call, result ->
-            when (call.method) {
-                "updateNotice" -> refreshNotice(this, result)
-                "done" -> {
-                    result.success(null)
-                    Handler(Looper.getMainLooper()).post { finish(e) }
-                }
-                else -> result.notImplemented()
-            }
-        }
-        e.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint(loader.findAppBundlePath(), "uploadInBackground"))
-        // If the Dart code hangs, later alerts must still be able to start an upload.
-        Handler(Looper.getMainLooper()).postDelayed({ finish(e) }, 60_000)
-    }
-
-    private fun finish(e: FlutterEngine) {
-        if (engine !== e) return
-        e.destroy()
-        engine = null
-        if (again) {
-            again = false
-            upload()
+            UploadJob.schedule(this)
         }
     }
 

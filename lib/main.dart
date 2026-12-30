@@ -108,16 +108,17 @@ class InfoButton extends StatelessWidget {
   );
 }
 
-/// Started by CardListener.kt for each new alert, without the app's screen: sends new card purchases to the cloud.
+/// Started by UploadJob.kt for each new alert, without the app's screen: sends new card purchases to the cloud.
 @pragma('vm:entry-point')
 Future<void> uploadInBackground() async {
   WidgetsFlutterBinding.ensureInitialized();
+  var sent = false;
   try {
     await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
     await openDb();
-    await uploadPurchases();
+    sent = await uploadPurchases();
   } finally {
-    await platform.invokeMethod('done');
+    await platform.invokeMethod('done', sent); // if false, Android tries again later
   }
 }
 
@@ -310,6 +311,20 @@ class _HomeState extends State<Home> {
   void initState() {
     super.initState();
     shownTab.value = 0; // a new session starts on the first tab
+    _checkUpdate();
+  }
+
+  /// Google Play asks the user and downloads the update. If the user misses the message, the next start shows it again.
+  Future<void> _checkUpdate() async {
+    try {
+      if (await platform.invokeMethod('checkUpdate') != true) return;
+      say(
+        'An update is ready.',
+        action: SnackBarAction(label: 'Restart', onPressed: () => platform.invokeMethod('installUpdate')),
+      );
+    } catch (e) {
+      debugPrint('Update check failed: $e');
+    }
   }
 
   @override
@@ -341,8 +356,6 @@ class AccountButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final user = FirebaseAuth.instance.currentUser;
-    final photo = user?.photoURL;
-    final name = user?.displayName ?? user?.email ?? '?';
     return IconButton(
       tooltip: 'Profile',
       onPressed: () async {
@@ -352,25 +365,28 @@ class AccountButton extends StatelessWidget {
         shownTab.value = -1;
         shownTab.value = tab;
       },
-      icon: user == null ? const Icon(Icons.account_circle, size: 32) : Avatar(photo: photo, name: name, radius: 16),
+      icon: user == null ? const Icon(Icons.account_circle, size: 32) : Avatar(own: true, name: myName, radius: 16),
     );
   }
 }
 
-/// A Google picture, or the first letter of [name] when there is none or it cannot load (offline).
+/// The user's Google picture if [own], or the first letter of [name] when there is none.
 class Avatar extends StatelessWidget {
-  const Avatar({super.key, required this.photo, required this.name, this.radius = 20});
+  const Avatar({super.key, required this.own, required this.name, this.radius = 20});
 
-  final String? photo;
+  final bool own;
   final String name;
   final double radius;
 
   @override
-  Widget build(BuildContext context) => CircleAvatar(
-    radius: radius,
-    foregroundImage: photo == null ? null : NetworkImage(photo!),
-    onForegroundImageError: photo == null ? null : (_, _) {},
-    child: Text(name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase()),
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: ownPhoto,
+    builder: (_, bytes, _) => CircleAvatar(
+      radius: radius,
+      foregroundImage: own && bytes != null ? MemoryImage(bytes) : null,
+      onForegroundImageError: own && bytes != null ? (_, _) {} : null,
+      child: Text(name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase()),
+    ),
   );
 }
 

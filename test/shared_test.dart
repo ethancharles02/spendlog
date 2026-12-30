@@ -91,5 +91,11 @@ void main() {
     await importNotifications();
     await Future<void>.delayed(const Duration(milliseconds: 50));
     expect((await purchase.get()).data()?['categoryId'], 7);
+    // The same after a restart of the app.
+    useCloud(cloud, 'u1');
+    profileId = 'u2';
+    await importNotifications();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect((await purchase.get()).data()?['categoryId'], 7);
   });
 }

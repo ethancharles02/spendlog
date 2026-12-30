@@ -19,6 +19,12 @@ import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.google.android.play.core.appupdate.AppUpdateManagerFactory
+import com.google.android.play.core.appupdate.AppUpdateOptions
+import com.google.android.play.core.install.InstallStateUpdatedListener
+import com.google.android.play.core.install.model.AppUpdateType
+import com.google.android.play.core.install.model.InstallStatus
+import com.google.android.play.core.install.model.UpdateAvailability
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -37,6 +43,7 @@ class MainActivity : FlutterActivity() {
     private var pendingNotify: MethodChannel.Result? = null
     private var pendingSave: Pair<MethodChannel.Result, String>? = null
     private var pendingScan: MethodChannel.Result? = null
+    private val updates by lazy { AppUpdateManagerFactory.create(applicationContext) }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -48,6 +55,11 @@ class MainActivity : FlutterActivity() {
                     Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
                         ?.contains(packageName) == true
                 )
+                "checkUpdate" -> checkUpdate(result)
+                "installUpdate" -> {
+                    updates.completeUpdate() // restarts the app
+                    result.success(null)
+                }
                 "updateNotice" -> CardListener.refreshNotice(this, result)
                 // Whether the phone has a working internet connection.
                 "online" -> result.success(
@@ -168,6 +180,36 @@ class MainActivity : FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    // Lets Google Play offer a newer version, at most once a day, and download it while the app is in use.
+    // Answers true when an update is ready to install. A copy that is not from Google Play gets false.
+    private fun checkUpdate(result: MethodChannel.Result) {
+        updates.appUpdateInfo.addOnFailureListener { result.success(false) }.addOnSuccessListener { info ->
+            if (info.installStatus() == InstallStatus.DOWNLOADED) return@addOnSuccessListener result.success(true)
+            val prefs = getPreferences(MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            if (info.updateAvailability() != UpdateAvailability.UPDATE_AVAILABLE ||
+                !info.isUpdateTypeAllowed(AppUpdateType.FLEXIBLE) ||
+                now - prefs.getLong("update_asked", 0) < 24 * 60 * 60 * 1000
+            ) return@addOnSuccessListener result.success(false)
+            prefs.edit().putLong("update_asked", now).apply()
+            var listener: InstallStateUpdatedListener? = null
+            fun answer(ready: Boolean) {
+                updates.unregisterListener(listener ?: return) // only the first answer counts
+                listener = null
+                result.success(ready)
+            }
+            listener = InstallStateUpdatedListener {
+                when (it.installStatus()) {
+                    InstallStatus.DOWNLOADED -> answer(true)
+                    InstallStatus.FAILED, InstallStatus.CANCELED -> answer(false)
+                }
+            }.also(updates::registerListener)
+            updates.startUpdateFlow(info, this, AppUpdateOptions.defaultOptions(AppUpdateType.FLEXIBLE))
+                .addOnSuccessListener { if (it != RESULT_OK) answer(false) }
+                .addOnFailureListener { answer(false) }
         }
     }
 

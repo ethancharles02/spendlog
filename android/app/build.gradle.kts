@@ -66,4 +66,5 @@ dependencies {
     // Run in Google Play services, so the app stays small.
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
     implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.2")
+    implementation("com.google.android.play:app-update:2.1.0")
 }

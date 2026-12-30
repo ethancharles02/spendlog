@@ -172,8 +172,7 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   /// The user's own Google picture; other people's profiles show the first letter of the name only.
-  Widget _avatar(Profile p) =>
-      Avatar(photo: p.id == me ? FirebaseAuth.instance.currentUser?.photoURL : null, name: p.name);
+  Widget _avatar(Profile p) => Avatar(own: p.id == me, name: p.id == me ? myName : p.name);
 
   Future<void> _pickProfile() async {
     if (_profiles.isEmpty) {
@@ -487,11 +486,7 @@ class _ProfilePageState extends State<ProfilePage> {
               ListTile(
                 leading: switch (_profiles.where((p) => p.id == profileId).firstOrNull) {
                   final p? => _avatar(p),
-                  null when profileId == me => _avatar((
-                    id: me,
-                    name: FirebaseAuth.instance.currentUser?.displayName ?? '?',
-                    email: null,
-                  )),
+                  null when profileId == me => _avatar((id: me, name: myName, email: null)),
                   null => const Icon(Icons.account_circle_outlined),
                 },
                 title: Text(_profileName(profileId)),

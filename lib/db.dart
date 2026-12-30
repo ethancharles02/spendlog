@@ -491,11 +491,39 @@ String? localDataPath;
 
 Future<File> _localFile() async => File(localDataPath ?? '${await getDatabasesPath()}/local_data.json');
 
+/// The user's own Google picture. Its file is next to the databases, so it shows offline and after "Clear cache".
+final ownPhoto = ValueNotifier<Uint8List?>(null);
+
+Future<File> _photoFile() async => File('${await getDatabasesPath()}/photo_$me');
+
+/// Shows the saved picture, then gets the current one from Google without a wait.
+Future<void> _loadPhoto(String? url) async {
+  final file = await _photoFile();
+  ownPhoto.value = file.existsSync() ? file.readAsBytesSync() : null;
+  if (url != null) _downloadPhoto(url, file).catchError((Object e) => debugPrint('Picture failed: $e')).ignore();
+}
+
+Future<void> _downloadPhoto(String url, File file) async {
+  final signOuts = _signOuts;
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+  try {
+    final response = await (await client.getUrl(Uri.parse(url))).close();
+    if (response.statusCode != 200) return;
+    final bytes = await consolidateHttpClientResponseBytes(response);
+    if (signOuts != _signOuts || listEquals(bytes, ownPhoto.value)) return; // signed out, or no change
+    file.writeAsBytesSync(bytes);
+    ownPhoto.value = bytes;
+  } finally {
+    client.close();
+  }
+}
+
 /// Lets tests use a fake Firestore as the cloud.
 @visibleForTesting
 void useCloud(FirebaseFirestore fs, String uid) {
   _fs = fs;
   _local = false;
+  _queuedTo = 0; // like a restart of the app
   me = profileId = uid;
 }
 
@@ -573,6 +601,9 @@ Future<void> _clearCsvColumns(DatabaseExecutor t) async {
 Future<void> clearForSignOut() async {
   _signOuts++;
   await _clearCopy();
+  final photo = await _photoFile();
+  if (photo.existsSync()) photo.deleteSync();
+  ownPhoto.value = null;
   // The alert text and the listen settings of this user must not go to the next user of the phone.
   await db.rawUpdate('UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL');
   await db.transaction((t) async {
@@ -706,6 +737,7 @@ Future<int> startSession(User user) async {
   _local = false;
   if (_realFieldValues != null) FieldValueFactoryPlatform.instance = _realFieldValues!;
   me = profileId = user.uid;
+  await _loadPhoto(user.photoURL);
   _deleting = false;
   lastVendors = {};
   lastProfiles = [];
@@ -824,6 +856,19 @@ Future<void> _writeOrThrow(List<void Function(WriteBatch)> ops) async {
 /// that would undo what the user changed in the purchase since then.
 var _queuedTo = 0;
 
+/// Ends when the server has answered for the alerts that this run of the app queued.
+Future<void> _alertsSent = Future.value();
+
+/// Whether an alert waits in the phone's copy of [profile] for the server's answer, or null if it is not there.
+Future<bool?> _waits(String profile, int id) async {
+  try {
+    final d = await _col('purchases', profile).doc('$id').get(const GetOptions(source: Source.cache));
+    return d.exists ? d.metadata.hasPendingWrites : null;
+  } catch (_) {
+    return null; // not in the phone's copy
+  }
+}
+
 /// Turns raw notifications captured since the last run into purchases of the selected profile.
 /// Each raw row is read once, so deleting a purchase does not bring it back.
 Future<void> importNotifications() async {
@@ -835,24 +880,34 @@ Future<void> importNotifications() async {
   final patterns = {
     for (final a in await listenApps()) a.package: [for (final p in a.patterns) p.pattern],
   };
+  final target = profileId;
+  // The app can stop before a shared profile answers. Then these alerts are already written, and a second write
+  // would undo what the members changed since then.
+  final waits = {
+    if (target != me)
+      for (final r in rows) r['id']: await _waits(target, r['posted_at'] as int),
+  };
   List<void Function(WriteBatch)> ops(String profile, {bool refused = false}) => [
     for (final r in rows)
       if (parseAlert(r['title'] as String?, (r['big_text'] ?? r['text']) as String?, patterns[r['package']] ?? [])
-          case final p?)
+          case final p? when waits[r['id']] != false)
         // The post time is the id, so two imports that run at the same time write one purchase.
-        (b) => b.set(_col('purchases', profile).doc('${r['posted_at']}'), {
-          'cents': p.cents,
-          'vendor': p.vendor,
-          'time': r['posted_at'],
-          'categoryId': null,
-          'source': 'card',
-          'note': null,
-          'resolved': false,
-          'seen': false,
-          if (refused) 'refused': true,
-        }),
+        if (waits[r['id']] == true && !refused)
+          // Changes nothing, but the server answers it like the write that waits.
+          (b) => b.update(_col('purchases', profile).doc('${r['posted_at']}'), {'source': 'card'})
+        else
+          (b) => b.set(_col('purchases', profile).doc('${r['posted_at']}'), {
+            'cents': p.cents,
+            'vendor': p.vendor,
+            'time': r['posted_at'],
+            'categoryId': null,
+            'source': 'card',
+            'note': null,
+            'resolved': false,
+            'seen': false,
+            if (refused) 'refused': true,
+          }),
   ];
-  final target = profileId;
   final next = _queuedTo = rows.last['id'] as int;
   final sending = _write(ops(target)).then((sent) async {
     // A profile that is no longer shared refuses the write. These purchases go to the own profile instead.
@@ -861,8 +916,8 @@ Future<void> importNotifications() async {
     await leaveProfile();
   });
   // A refusal can come after this app stops, so the rows stay until the shared profile answers.
-  // Known limit: if the app restarts before that answer, the next import overwrites an edit made meanwhile.
-  target == me ? await _advance(next) : sending.then((_) => _advance(next));
+  _alertsSent = target == me ? sending : sending.then((_) => _advance(next));
+  if (target == me) await _advance(next);
 }
 
 /// Moves the import cursor forward, never back.
@@ -879,15 +934,20 @@ Future<void> _clearImported() async => db.rawUpdate(
   [await metaValue('last_raw_id') ?? 0],
 );
 
-/// Sends new card purchases to the cloud while the app is closed. Offline, Firestore keeps them and sends them later.
-Future<void> uploadPurchases() async {
+/// Sends new card purchases to the cloud while the app is closed. Returns false if some are not sent yet.
+Future<bool> uploadPurchases() async {
   final user = await FirebaseAuth.instance.authStateChanges().first;
-  if (user == null) return;
+  if (user == null) return true;
   me = user.uid;
   profileId = await _pref('profile_$me') ?? me;
   await importNotifications();
-  await _fs.waitForPendingWrites().timeout(const Duration(seconds: 30), onTimeout: () {});
+  var sent = true;
+  // The alerts first: right after the import, waitForPendingWrites() can miss them.
+  await _alertsSent
+      .then((_) => _fs.waitForPendingWrites())
+      .timeout(const Duration(seconds: 30), onTimeout: () => sent = false);
   await updateNotice();
+  return sent;
 }
 
 /// Counts the new purchases of the selected profile for the Kotlin notification, then updates it.
