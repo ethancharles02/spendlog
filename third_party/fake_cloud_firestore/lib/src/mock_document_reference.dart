@@ -230,6 +230,10 @@ class MockDocumentReference<T extends Object?>
   Future<DocumentSnapshot<T>> get([GetOptions? options]) async {
     await _firestore.maybeThrowSecurityException(path, Method.read);
     maybeThrowException(this, Invocation.method(#get, [options]));
+    // Like the real one: a document that the phone's copy does not know is an error.
+    if (options?.source == Source.cache && !_exists()) {
+      throw FirebaseException(plugin: 'cloud_firestore', code: 'unavailable');
+    }
     return _getSync(options);
   }
 

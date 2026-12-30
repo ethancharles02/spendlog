@@ -11,6 +11,7 @@ import android.content.pm.ApplicationInfo
 import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Telephony
@@ -112,15 +113,20 @@ class CardListener : NotificationListenerService() {
             val manager = context.getSystemService(NotificationManager::class.java)
             if (count == 0L) return manager.cancel(NOTICE_ID)
             if (!alert && manager.activeNotifications.none { it.id == NOTICE_ID }) return
-            manager.createNotificationChannel(
-                NotificationChannel("new_purchases", "New purchases", NotificationManager.IMPORTANCE_DEFAULT)
-            )
             val open = PendingIntent.getActivity(
                 context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
             )
+            val notice = if (Build.VERSION.SDK_INT >= 26) {
+                manager.createNotificationChannel(
+                    NotificationChannel("new_purchases", "New purchases", NotificationManager.IMPORTANCE_DEFAULT)
+                )
+                Notification.Builder(context, "new_purchases")
+            } else {
+                @Suppress("DEPRECATION") Notification.Builder(context) // Android 7 has no channels
+            }
             manager.notify(
                 NOTICE_ID,
-                Notification.Builder(context, "new_purchases")
+                notice
                     .setSmallIcon(R.drawable.ic_notify)
                     .setContentTitle(if (count == 1L) "New purchase logged" else "$count new purchases logged")
                     .setContentText("Tap to review")

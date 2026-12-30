@@ -201,7 +201,21 @@ class _ProfilePageState extends State<ProfilePage> {
                 leading: _avatar(p),
                 title: Text(_profileName(p.id)),
                 subtitle: _ownerEmail(p.id),
-                trailing: p.id == profileId ? const Icon(Icons.check) : null,
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (p.id == profileId) const Icon(Icons.check),
+                    if (p.id != me)
+                      IconButton(
+                        icon: const Icon(Icons.close),
+                        tooltip: 'Leave ${_profileName(p.id)}',
+                        onPressed: () {
+                          Navigator.pop(context);
+                          _leave(p);
+                        },
+                      ),
+                  ],
+                ),
                 onTap: () => Navigator.pop(context, p.id),
               ),
           ],
@@ -211,6 +225,31 @@ class _ProfilePageState extends State<ProfilePage> {
     if (id == null || id == profileId) return;
     await selectProfile(id);
     setState(() {});
+  }
+
+  Future<void> _leave(Profile p) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Leave ${_profileName(p.id)}?'),
+        content: Text(
+          'You will no longer be able to see it. The purchases that you added will stay in it. '
+          '${p.id == profileId ? 'New card purchases will go to your own profile. ' : ''}'
+          'To join again, you will need a new invite.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Leave')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final error = await withSpinner(context, 'Leaving…', () => leaveShared(p.id));
+    if (error != null) {
+      say(error);
+      return _show(() {}); // the own profile can be open already
+    }
+    _show(() => _profiles = [..._profiles]..remove(p));
   }
 
   /// Deletes the parts that the user picks. The Spendlog account takes all parts with it.
@@ -270,7 +309,7 @@ class _ProfilePageState extends State<ProfilePage> {
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('Sign out anyway?'),
-          content: const Text('Some changes are not sent to the cloud yet. If you sign out now, they are lost.'),
+          content: const Text('Some changes are not sent to the cloud yet. If you sign out now, they will be lost.'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
             TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Sign out')),
@@ -372,7 +411,7 @@ class _ProfilePageState extends State<ProfilePage> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Reload data from the cloud?'),
-        content: const Text("The app deletes this phone's copy of your data and downloads it again from the cloud."),
+        content: const Text("The app will delete this phone's copy of your data and download it again from the cloud."),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
           TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Reload')),
@@ -434,7 +473,7 @@ class _ProfilePageState extends State<ProfilePage> {
                 title: const Text('Sign in with Google'),
                 trailing: const InfoButton(
                   'Signed out, your data stays on this phone. Sign in to save it to your account, use it on '
-                  'other phones, and share it. The purchases on this phone then go to your account.',
+                  'other phones, and share it. The purchases on this phone will then go to your account.',
                 ),
                 onTap: () => withSpinner(context, 'Signing in…', signInWithGoogle),
               )
@@ -694,7 +733,7 @@ class _BudgetSettingsPageState extends State<BudgetSettingsPage> {
         actions: const [
           InfoButton(
             'A month uses these category budgets when it does not have its own budget. '
-            'A change to a category budget also removes the own budgets of this month and later months.',
+            'A change to a category budget will also remove the own budgets of this month and later months.',
           ),
         ],
       ),
@@ -822,7 +861,7 @@ class _CategoriesPageState extends State<CategoriesPage> {
     final count = await withSpinner(context, 'Counting purchases…', () => purchaseCount(c.id));
     if (!mounted) return;
     final purchases = '$count ${count == 1 ? 'purchase' : 'purchases'}';
-    final name = (await askText(context, 'Rename ${c.name}', c.name, hint: 'This changes $purchases'))?.trim();
+    final name = (await askText(context, 'Rename ${c.name}', c.name, hint: 'This will change $purchases'))?.trim();
     if (name == null || name.isEmpty || name == c.name || !mounted) return;
     final other = _categories.where((x) => x.id != c.id && x.name.toLowerCase() == name.toLowerCase()).firstOrNull;
     if (other == null) {
@@ -835,9 +874,7 @@ class _CategoriesPageState extends State<CategoriesPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('Merge ${c.name} into ${other.name}?'),
-        content: Text(
-          '$purchases ${count == 1 ? 'moves' : 'move'} to ${other.name}. ${c.name} and its budgets are deleted.',
-        ),
+        content: Text('$purchases will move to ${other.name}. ${c.name} and its budgets will be deleted.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
           TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Merge')),
@@ -1004,7 +1041,7 @@ class _SharePageState extends State<SharePage> {
     return Scaffold(
       appBar: AppBar(
         leading: const CloseButton(),
-        title: const Text('Share your profile'),
+        title: const Text('Share profile'),
         actions: [
           IconButton(
             icon: const Icon(Icons.contacts_outlined),
@@ -1072,11 +1109,11 @@ class _DeleteDialogState extends State<DeleteDialog> {
     'purchases': ('Purchases', null),
     'names': ('Remembered names', 'The name of each vendor'),
     'vendorCategories': ('Remembered categories', 'The category of each vendor'),
-    'categories': ('Categories', 'Purchases become uncategorized'),
+    'categories': ('Categories', 'Purchases will become uncategorized'),
     'budgets': ('Budgets', null),
     'incomes': ('Incomes', null),
     'listening': ('Notification listening rules', null),
-    'account': ('Spendlog account', 'Sign-in, sharing and invites. Your Google account stays.'),
+    'account': ('Spendlog account', 'Sign-in, sharing and invites. Your Google account will stay.'),
   };
   final _keys = [
     for (final k in _labels.keys)
@@ -1119,8 +1156,8 @@ class _DeleteDialogState extends State<DeleteDialog> {
               padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
               child: Text(
                 [
-                  if (!isLocal) 'This deletes from your own profile.',
-                  'You cannot undo this.',
+                  if (!isLocal) 'This will delete from your own profile.',
+                  'You will not be able to undo this.',
                   if (on.contains('account')) 'Choose your Google account again to confirm.',
                 ].join(' '),
               ),

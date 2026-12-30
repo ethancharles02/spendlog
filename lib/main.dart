@@ -225,13 +225,15 @@ Future<void> askNotificationAccess(BuildContext context) async {
     builder: (context) => AlertDialog(
       title: const Text('Allow Spendlog to read notifications?'),
       content: const Text(
-        'Spendlog reads the notifications of the apps in its Notification listening list, '
-        'also when Spendlog is closed. '
+        'Spendlog reads the notifications of the apps in its Notification listening list to log your card '
+        'purchases, also when Spendlog is closed. '
         'At first, the list has Discover. You can change the list in the Profile menu. '
         'Spendlog keeps the notifications with a dollar amount on this phone. '
-        'It saves the amount, vendor and time of each purchase. If you sign in, they go to your account, '
-        'where the people you share your profile with can see them. The apps in the list and their patterns '
-        'also go to your account, for your other phones. It never reads text messages.',
+        'It saves the amount, vendor and time of each purchase. If you sign in, Spendlog sends them to the '
+        'selected profile, also when Spendlog is closed. This can be your own profile or a profile that another '
+        'person shares with you. All people in that profile can see and change these purchases. '
+        'The apps in the list and their patterns also go to your account, for your other phones. '
+        'Spendlog never reads text messages.',
       ),
       actions: [
         TextButton(onPressed: openPrivacyPolicy, child: const Text('Privacy policy')),
@@ -306,15 +308,23 @@ class Home extends StatefulWidget {
 
 class _HomeState extends State<Home> {
   int _tab = 0;
+  late final _lifecycle = AppLifecycleListener(onRestart: _checkUpdate);
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
     super.initState();
+    _lifecycle; // starts to listen
     shownTab.value = 0; // a new session starts on the first tab
     _checkUpdate();
   }
 
-  /// Google Play asks the user and downloads the update. If the user misses the message, the next start shows it again.
+  /// Google Play asks the user and downloads the update. A return to the app shows a missed message again.
   Future<void> _checkUpdate() async {
     try {
       if (await platform.invokeMethod('checkUpdate') != true) return;

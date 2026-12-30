@@ -158,7 +158,7 @@ class _BankPageState extends State<BankPage> with DragSelect {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(label, style: text.labelSmall?.copyWith(color: colors.primary)),
-          Text(name, style: text.titleSmall, maxLines: 2, overflow: TextOverflow.ellipsis),
+          Text(name, style: text.titleSmall),
           Text(formatDate(date), style: text.bodySmall),
           Text(dollars(cents), style: text.titleMedium),
         ],
@@ -362,6 +362,8 @@ class _ColumnsPageState extends State<ColumnsPage> {
       child: DropdownButtonFormField<int>(
         initialValue: value,
         isExpanded: true,
+        isDense: false, // with no item height, a long example wraps
+        itemHeight: null,
         decoration: InputDecoration(labelText: label),
         items: [
           for (var i = 0; i < widget.header.length; i++)
@@ -370,7 +372,6 @@ class _ColumnsPageState extends State<ColumnsPage> {
               child: Text(
                 '${widget.header[i].isEmpty ? 'Column ${i + 1}' : widget.header[i]}'
                 '${i < sample.length && sample[i].isNotEmpty ? '  (e.g. ${sample[i]})' : ''}',
-                overflow: TextOverflow.ellipsis,
               ),
             ),
         ],

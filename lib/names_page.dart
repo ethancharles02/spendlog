@@ -84,8 +84,8 @@ class _NamesPageState extends State<NamesPage> {
       actions: const [
         InfoButton(
           'Spendlog remembers the name and the category that you give to a vendor, and suggests them for new purchases.'
-          '\n\nIf you delete one, your purchases and their categories stay. '
-          'Purchases from that vendor then show the vendor text instead of the name.',
+          '\n\nIf you delete one, your purchases and their categories will stay. '
+          'Purchases from that vendor will then show the vendor text instead of the name.',
         ),
       ],
     ),

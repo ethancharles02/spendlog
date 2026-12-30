@@ -104,6 +104,10 @@ class FakeFirebaseFirestore implements FirebaseFirestore {
         null);
   }
 
+  /// Writes apply at once here, so none wait.
+  @override
+  Future<void> waitForPendingWrites() async {}
+
   @override
   WriteBatch batch() {
     return MockWriteBatch();

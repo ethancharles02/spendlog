@@ -63,12 +63,12 @@ class UploadJob : JobService() {
         fun schedule(context: Context, replace: Boolean = true) {
             val jobs = context.getSystemService(JobScheduler::class.java)
             if (!replace && jobs.getPendingJob(ID) != null) return
-            jobs.schedule(
-                JobInfo.Builder(ID, ComponentName(context, UploadJob::class.java))
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    .apply { if (Build.VERSION.SDK_INT >= 31) setExpedited(true) }
-                    .build()
-            )
+            fun job(expedited: Boolean) = JobInfo.Builder(ID, ComponentName(context, UploadJob::class.java))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .apply { if (expedited && Build.VERSION.SDK_INT >= 31) setExpedited(true) }
+                .build()
+            // Android refuses an expedited job when the app has used up its time for them today.
+            if (jobs.schedule(job(true)) == JobScheduler.RESULT_FAILURE) jobs.schedule(job(false))
         }
     }
 }

@@ -74,7 +74,7 @@ class _ListenAppsPageState extends State<ListenAppsPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('Stop listening to ${a.label}?'),
-        content: const Text('Its patterns are deleted too. Purchases already logged stay.'),
+        content: const Text('Its patterns will be deleted too. Purchases already logged will stay.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
           TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Stop listening')),

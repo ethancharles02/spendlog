@@ -172,7 +172,7 @@ class _SpendingPageState extends State<SpendingPage> {
                             picked == null ? 'spent' : '${share(picked.cents)} · ${picked.name}',
                             style: text.bodySmall,
                             textAlign: TextAlign.center,
-                            maxLines: 2,
+                            maxLines: 3,
                             overflow: TextOverflow.ellipsis,
                           ),
                         ],

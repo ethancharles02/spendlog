@@ -98,4 +98,26 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 50));
     expect((await purchase.get()).data()?['categoryId'], 7);
   });
+
+  test('Leaving a shared profile removes only this user and opens the own profile', () async {
+    final cloud = FakeFirebaseFirestore();
+    useCloud(cloud, 'u1');
+    profileId = 'u2';
+    final shared = cloud.collection('profiles').doc('u2');
+    await cloud.collection('profiles').doc('u1').set({
+      'members': ['u1'],
+    });
+    await shared.set({
+      'name': 'Two',
+      'members': ['u2', 'u1', 'u3'],
+      'emails': {'u2': 'two@example.com', 'u1': 'one@example.com', 'u3': 'three@example.com'},
+    });
+    expect(await leaveShared('u2'), null);
+    expect(profileId, 'u1');
+    expect((await shared.get()).data(), {
+      'name': 'Two',
+      'members': ['u2', 'u3'],
+      'emails': {'u2': 'two@example.com', 'u3': 'three@example.com'},
+    });
+  });
 }

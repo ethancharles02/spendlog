@@ -399,7 +399,7 @@ class _PurchasesPageState extends State<PurchasesPage> with DragSelect {
                                       if (p.note != null) TextSpan(text: '\n${p.note}'),
                                     ],
                                   ),
-                                  maxLines: 2,
+                                  maxLines: p.refused ? 3 : 2, // shortens only a long note
                                   overflow: TextOverflow.ellipsis,
                                 ),
                                 trailing: FittedBox(
@@ -680,7 +680,7 @@ class _PurchaseFormState extends State<PurchaseForm> {
       child: Scaffold(
         appBar: AppBar(
           leading: const CloseButton(),
-          title: Text(widget.purchase == null ? 'Add purchase' : 'Edit purchase'),
+          title: Text(widget.purchase == null ? 'Add purchase' : 'Edit'),
           actions: [
             if (widget.draft == null)
               IconButton(tooltip: 'Scan receipt', icon: const Icon(Icons.document_scanner_outlined), onPressed: _scan),

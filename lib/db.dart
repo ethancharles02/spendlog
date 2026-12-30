@@ -498,19 +498,29 @@ Future<File> _photoFile() async => File('${await getDatabasesPath()}/photo_$me')
 
 /// Shows the saved picture, then gets the current one from Google without a wait.
 Future<void> _loadPhoto(String? url) async {
+  ownPhoto.value = null;
   final file = await _photoFile();
-  ownPhoto.value = file.existsSync() ? file.readAsBytesSync() : null;
-  if (url != null) _downloadPhoto(url, file).catchError((Object e) => debugPrint('Picture failed: $e')).ignore();
+  try {
+    // Another user's picture stays when Google ends a session without a sign-out in the app.
+    for (final f in file.parent.listSync()) {
+      if (f.path.startsWith('${file.parent.path}/photo_') && f.path != file.path) f.deleteSync();
+    }
+    if (file.existsSync()) ownPhoto.value = file.readAsBytesSync();
+  } catch (e) {
+    debugPrint('Picture not read: ${e.runtimeType}'); // the letter shows
+  }
+  if (url == null) return;
+  _downloadPhoto(url, file).catchError((Object e) => debugPrint('Picture failed: ${e.runtimeType}')).ignore();
 }
 
 Future<void> _downloadPhoto(String url, File file) async {
-  final signOuts = _signOuts;
+  final (signOuts, owner) = (_signOuts, me);
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
   try {
     final response = await (await client.getUrl(Uri.parse(url))).close();
     if (response.statusCode != 200) return;
     final bytes = await consolidateHttpClientResponseBytes(response);
-    if (signOuts != _signOuts || listEquals(bytes, ownPhoto.value)) return; // signed out, or no change
+    if (signOuts != _signOuts || owner != me || listEquals(bytes, ownPhoto.value)) return; // another user, or no change
     file.writeAsBytesSync(bytes);
     ownPhoto.value = bytes;
   } finally {
@@ -601,9 +611,6 @@ Future<void> _clearCsvColumns(DatabaseExecutor t) async {
 Future<void> clearForSignOut() async {
   _signOuts++;
   await _clearCopy();
-  final photo = await _photoFile();
-  if (photo.existsSync()) photo.deleteSync();
-  ownPhoto.value = null;
   // The alert text and the listen settings of this user must not go to the next user of the phone.
   await db.rawUpdate('UPDATE raw_notifications SET title = NULL, text = NULL, big_text = NULL');
   await db.transaction((t) async {
@@ -624,6 +631,9 @@ Future<void> clearForSignOut() async {
   await setSkippedSignIn(false);
   await setMeta('unseen', 0);
   await platform.invokeMethod('updateNotice');
+  ownPhoto.value = null;
+  final photo = await _photoFile();
+  if (photo.existsSync()) photo.deleteSync();
 }
 
 DateTime? _leftProfile;
@@ -859,13 +869,14 @@ var _queuedTo = 0;
 /// Ends when the server has answered for the alerts that this run of the app queued.
 Future<void> _alertsSent = Future.value();
 
-/// Whether an alert waits in the phone's copy of [profile] for the server's answer, or null if it is not there.
+/// True if the write of an alert to [profile] waits for the server's answer, false if it needs no write,
+/// or null if this phone never wrote it.
 Future<bool?> _waits(String profile, int id) async {
   try {
     final d = await _col('purchases', profile).doc('$id').get(const GetOptions(source: Source.cache));
-    return d.exists ? d.metadata.hasPendingWrites : null;
+    return d.exists && d.metadata.hasPendingWrites; // not there: the user deleted or moved it
   } catch (_) {
-    return null; // not in the phone's copy
+    return null; // unknown to the phone's copy
   }
 }
 
@@ -913,7 +924,7 @@ Future<void> importNotifications() async {
     // A profile that is no longer shared refuses the write. These purchases go to the own profile instead.
     if (sent || target == me) return;
     _send(ops(me, refused: true));
-    await leaveProfile();
+    if (profileId == target) await leaveProfile();
   });
   // A refusal can come after this app stops, so the rows stay until the shared profile answers.
   _alertsSent = target == me ? sending : sending.then((_) => _advance(next));
@@ -946,7 +957,8 @@ Future<bool> uploadPurchases() async {
   await _alertsSent
       .then((_) => _fs.waitForPendingWrites())
       .timeout(const Duration(seconds: 30), onTimeout: () => sent = false);
-  await updateNotice();
+  // Fails when the profile is no longer shared. Another try would not help.
+  await updateNotice().catchError((Object e) => debugPrint('Notice not updated: ${e.runtimeType}'));
   return sent;
 }
 
@@ -1411,6 +1423,32 @@ Future<void> removeAccess(String uid) async => _send([
     'emails.$uid': FieldValue.delete(),
   }),
 ]);
+
+/// Ends the user's access to a profile that another person shares. Returns an error message if that did not work.
+/// Waits for the server, so that purchases on their way to that profile arrive before the access ends.
+Future<String?> leaveShared(String id) async {
+  final error = await _sendAll();
+  if (error != null) return error;
+  // First, or the open tabs would say that the owner stopped sharing.
+  if (id == profileId) {
+    await selectProfile(me);
+    _leftProfile = DateTime.now();
+  }
+  final left = await _write([
+    (b) => b.update(_profile(id), {
+      'members': FieldValue.arrayRemove([me]),
+      'emails.$me': FieldValue.delete(),
+    }),
+  ]).then<bool?>((ok) => ok).timeout(const Duration(seconds: 15), onTimeout: () => null);
+  if (left == null) return 'The server has not answered yet. You will leave the profile when the phone is online.';
+  if (left) return null;
+  try {
+    await _profile(id).get(_server).timeout(const Duration(seconds: 5));
+  } on FirebaseException catch (e) {
+    if (e.code == 'permission-denied') return null; // the owner ended the access first
+  } catch (_) {}
+  return 'Could not leave the profile. Try again.';
+}
 
 Invite _invite(DocumentSnapshot<Map<String, dynamic>> d) => (
   from: d['from'] as String,

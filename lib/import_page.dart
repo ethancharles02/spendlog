@@ -71,17 +71,15 @@ class _ColumnsDialogState extends State<_ColumnsDialog> {
                 children: [
                   Expanded(flex: 3, child: Text(label)),
                   Expanded(
-                    flex: 4,
+                    flex: 5,
                     child: DropdownButton<int?>(
                       isExpanded: true,
+                      itemHeight: null, // a long name wraps
                       value: _columns[f],
                       items: [
                         const DropdownMenuItem(value: null, child: Text('None')),
                         for (final (i, h) in widget.header.indexed)
-                          DropdownMenuItem(
-                            value: i,
-                            child: Text(h.isEmpty ? 'Column ${i + 1}' : h, overflow: TextOverflow.ellipsis),
-                          ),
+                          DropdownMenuItem(value: i, child: Text(h.isEmpty ? 'Column ${i + 1}' : h)),
                       ],
                       onChanged: (i) => setState(() => i == null ? _columns.remove(f) : _columns[f] = i),
                     ),
@@ -91,8 +89,6 @@ class _ColumnsDialogState extends State<_ColumnsDialog> {
                     flex: 4,
                     child: Text(
                       _columns[f] == null ? '' : csvCell(widget.example, _columns[f]) ?? '(empty)',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
@@ -238,7 +234,7 @@ class _PreviewPageState extends State<_PreviewPage> with DragSelect {
                       leading: const Icon(Icons.info_outline),
                       title: Text(
                         [
-                          if (!isLocal && profileId != me) 'These go to a profile that is shared with you.',
+                          if (!isLocal && profileId != me) 'These will go to a profile that is shared with you.',
                           if (logged.isNotEmpty) '${logged.length} already in your log are not added.',
                           if (newCategories.isNotEmpty) 'New categories: ${newCategories.join(', ')}.',
                           if (logged.isEmpty && newCategories.isEmpty) 'None of these are in your log yet.',
