@@ -20,6 +20,7 @@ import io.flutter.FlutterInjector
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.Executors
 
 class CardListener : NotificationListenerService() {
     private var engine: FlutterEngine? = null // runs uploadInBackground() in main.dart
@@ -28,7 +29,9 @@ class CardListener : NotificationListenerService() {
     // Also saves the alerts that were posted while the listener was off. Alerts saved before are skipped.
     override fun onListenerConnected() = activeNotifications.orEmpty().forEach(::onNotificationPosted)
 
-    override fun onNotificationPosted(sbn: StatusBarNotification) {
+    override fun onNotificationPosted(sbn: StatusBarNotification) = dbThread.execute { save(sbn) }
+
+    private fun save(sbn: StatusBarNotification) {
         val debug = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         // Debug builds also accept `adb shell cmd notification post`, for testing without a purchase.
         if (sbn.packageName !in packages() && !(debug && sbn.packageName == "com.android.shell")) return
@@ -57,7 +60,7 @@ class CardListener : NotificationListenerService() {
         }
         if (id != -1L) {
             updateNotice(this, alert = true)
-            upload()
+            Handler(Looper.getMainLooper()).post { upload() }
         }
     }
 
@@ -74,10 +77,7 @@ class CardListener : NotificationListenerService() {
         engine = e
         MethodChannel(e.dartExecutor.binaryMessenger, "platform").setMethodCallHandler { call, result ->
             when (call.method) {
-                "updateNotice" -> {
-                    updateNotice(this, alert = false)
-                    result.success(null)
-                }
+                "updateNotice" -> refreshNotice(this, result)
                 "done" -> {
                     result.success(null)
                     Handler(Looper.getMainLooper()).post { finish(e) }
@@ -117,6 +117,15 @@ class CardListener : NotificationListenerService() {
     }
 
     companion object {
+        // Reads and writes finance.db. Never the main thread: a transaction of the Dart code needs that thread to end,
+        // so a wait for its lock there froze the app until the wait timed out.
+        private val dbThread = Executors.newSingleThreadExecutor()
+
+        // Updates a notice that is shown, then answers the Dart code.
+        fun refreshNotice(context: Context, result: MethodChannel.Result) = dbThread.execute {
+            updateNotice(context, alert = false)
+            Handler(Looper.getMainLooper()).post { result.success(null) }
+        }
 
         // Text messaging apps. Play does not permit reading text messages through their notifications.
         fun smsApps(context: Context): Set<String> =
@@ -127,7 +136,7 @@ class CardListener : NotificationListenerService() {
         private const val NOTICE_ID = 1
 
         // Shows how many purchases are not opened yet. Without [alert], it only updates a notice that is shown.
-        fun updateNotice(context: Context, alert: Boolean) {
+        private fun updateNotice(context: Context, alert: Boolean) {
             val count = runCatching {
                 openDb(context).use {
                     DatabaseUtils.longForQuery(
@@ -138,7 +147,7 @@ class CardListener : NotificationListenerService() {
                         null,
                     )
                 }
-            }.getOrDefault(0L)
+            }.getOrElse { return } // unknown, so the notice stays as it is
             val manager = context.getSystemService(NotificationManager::class.java)
             if (count == 0L) return manager.cancel(NOTICE_ID)
             if (!alert && manager.activeNotifications.none { it.id == NOTICE_ID }) return

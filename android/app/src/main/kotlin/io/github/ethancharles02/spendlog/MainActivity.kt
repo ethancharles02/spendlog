@@ -48,10 +48,7 @@ class MainActivity : FlutterActivity() {
                     Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
                         ?.contains(packageName) == true
                 )
-                "updateNotice" -> {
-                    CardListener.updateNotice(this, alert = false)
-                    result.success(null)
-                }
+                "updateNotice" -> CardListener.refreshNotice(this, result)
                 // Whether the phone has a working internet connection.
                 "online" -> result.success(
                     getSystemService(ConnectivityManager::class.java).run {
